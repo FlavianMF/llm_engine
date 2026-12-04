@@ -219,13 +219,13 @@ class TestDiscovery(unittest.TestCase):
             raise FileNotFoundError("wslpath")
 
         win = gpu_boost.translate_posix_to_windows_path(
-            "/home/flv/projetos/llm/llm-boost/scripts/Set-LenovoBoost.ps1",
+            "/home/user/llm-boost/scripts/Set-LenovoBoost.ps1",
             env={"WSL_DISTRO_NAME": "Ubuntu-24.04"},
             runner=missing_wslpath,
         )
         self.assertEqual(
             win,
-            r"\\wsl.localhost\Ubuntu-24.04\home\flv\projetos\llm\llm-boost\scripts\Set-LenovoBoost.ps1",
+            r"\\wsl.localhost\Ubuntu-24.04\home\user\llm-boost\scripts\Set-LenovoBoost.ps1",
         )
 
 

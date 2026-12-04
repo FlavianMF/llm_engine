@@ -9,7 +9,7 @@ Lock an implementation-ready spec ([docs/boost-spec.md](../boost-spec.md)) and v
 ## Notes
 
 - Domain & constraints: [GLOSSARY.md](../../GLOSSARY.md) (**Raw Machine Code Engine**, **Host Binary**, **GPU Kernel**, **Zero-Toolchain Rule**, **Execution Tier**, **Benchmark Baseline**, **Greedy-Decode Parity**).
-- Companion repo: `/home/flv/projetos/llm/llm-boost` (`scripts/Set-LenovoBoost.ps1`, `shell/llm-boost.sh`, `profiles/*.json`).
+- Companion repo: `../llm-boost` (`scripts/Set-LenovoBoost.ps1`, `shell/llm-boost.sh`, `profiles/*.json`).
 - Skills every session should consult: `grilling`, `domain-modeling` (for `wayfinder:grilling`), `research` (for `wayfinder:research`).
 - Settled charting constraints:
   - **Layer**: Python tooling and server-launch layer only; **Host Binary** stays untouched.

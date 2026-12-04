@@ -12,11 +12,11 @@ Locate or install local `llama.cpp` (`llama-bench` and `llama-cli`) and obtain t
 
 ### Provisioned binaries and model weights
 
-- **`llama.cpp` binaries**: Already installed at `/home/flv/.local/bin/{llama-bench,llama-cli,llama-quantize,llama-server}` (symlinks to `/home/flv/.local/src/llama.cpp/build/bin/`), version `0.8.0-dev (build 1, commit ac8e169)`, built with GNU 13.3.0 for `x86_64` with CUDA 12.0 support (`NVIDIA GeForce RTX 5050 Laptop GPU`, 8123 MiB VRAM).
+- **`llama.cpp` binaries**: Already installed at `~/.local/bin/{llama-bench,llama-cli,llama-quantize,llama-server}` (symlinks to `~/.local/src/llama.cpp/build/bin/`), version `0.8.0-dev (build 1, commit ac8e169)`, built with GNU 13.3.0 for `x86_64` with CUDA 12.0 support (`NVIDIA GeForce RTX 5050 Laptop GPU`, 8123 MiB VRAM).
 - **`Qwen3-0.6B` (`Q8_0`) weights**: Downloaded directly from `https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf` (no TLS block) to `models/Qwen3-0.6B-Q8_0.gguf` (gitignored via `.gitignore`).
   - Size: `639,446,688` bytes (`604.15 MiB` reported by `llama-bench`, `596.05 M` params).
   - SHA256: `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`.
-- **Other locally cached Qwen3 GGUFs** (relevant for Stage 2): `/home/flv/.cache/huggingface/hub/` already contains `models--Qwen--Qwen3-8B-GGUF` and `models--unsloth--Qwen3.6-35B-A3B-GGUF`.
+- **Other locally cached Qwen3 GGUFs** (relevant for Stage 2): `~/.cache/huggingface/hub/` already contains `models--Qwen--Qwen3-8B-GGUF` and `models--unsloth--Qwen3.6-35B-A3B-GGUF`.
 
 ### Critical benchmark trap discovered
 

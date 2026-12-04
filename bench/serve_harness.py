@@ -48,9 +48,14 @@ except ImportError:
     )
 
 DEFAULT_MODEL = "models/Qwen3-0.6B-Q8_0.gguf"
-QWEN36_MOE_MODEL = (
-    "/home/flv/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/"
-    "snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+HF_HOME = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+QWEN36_MOE_MODEL = str(
+    HF_HOME
+    / "hub"
+    / "models--unsloth--Qwen3.6-35B-A3B-GGUF"
+    / "snapshots"
+    / "a483e9e6cbd595906af30beda3187c2663a1118c"
+    / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
 )
 VRAM_CEILING_MIB = 7639
 
