@@ -14,13 +14,13 @@
 ### 1.2 Draft Abstract
 Modern local Large Language Model (LLM) inference engines rely on multi-million-line C++, CUDA, and build-system stacks (`llama.cpp`, `vLLM`, `TensorRT-LLM`), yet still underutilize consumer laptop hardware when serving sparse Mixture-of-Experts (MoE) models whose weights exceed discrete GPU VRAM. We present `llm_engine`, a **Zero-Toolchain Raw Machine Code Engine** emitted directly as W^X ELF64 x86-64 binaries from zero-dependency Python standard-library scripts—invoking no C/C++ compiler, assembler, linker, or CUDA compiler (`gcc`, `clang`, `nasm`, `gas`, `ld`, `nvcc`, `ptxas`). Across four progressively capable binaries (`21 KiB` static CPU, `73 KiB` VRAM-resident GPU, `169 KiB` Hybrid Split MoE, and a `249 KiB` unified 3-tier OpenAI HTTP/1.1 + SSE multi-slot server), the engine achieves bit-identical **Greedy-Decode Parity** against `llama.cpp` (`0.8.0-dev`) on `Qwen3-0.6B-Q8_0`, `Qwen3-8B-Q4_K_M`, and the 35B-parameter hybrid Gated DeltaNet + MoE model `Qwen3.6-35B-A3B-UD-IQ4_XS` on a Lenovo LOQ laptop (Intel Core i7-13650HX + NVIDIA RTX 5050 8 GB under WSL2).
 
-On single-stream inference, our compiler-free binaries outperform `llama.cpp` by **1.08×–1.13×** on pure CPU (`39.91–41.65 tok/s` vs. `37.02 tok/s`), **1.21×–1.32×** on VRAM-resident GPU (`291.02–329.26 tok/s` vs. `241.15 tok/s`), and **3.80× decode / 9.51× prefill** on Hybrid Split MoE (`16.71 tok/s` vs. `4.40 tok/s` decode; `19.97 tok/s` vs. `2.10 tok/s` prefill) while strictly obeying a hard `<= 7639 MiB` VRAM ceiling (`5884 MiB` peak, zero silent PCIe system-memory fallback). For multi-slot hybrid serving (`c = 4` concurrent requests), we introduce **32-byte `d_tok_pos` device-pointer indirection** across the four state-touching PTX kernels, enabling all concurrent slots to share a single startup-captured 64-graph set at **0 B additional graph VRAM per slot** and **+0.32 µs/token** overhead. Combined with expert-grouped batched prefill (`--prefill-chunk 64`), pinned host DMA staging, and immediate first-token SSE emission, `build/engine_serve` reduces `c = 4` hybrid average TTFT by **47.5%** (`9124.55 ms -> 4793.94 ms`), raises steady-state aggregate decode from `13.77 tok/s` to `15.98 tok/s` (matching single-slot CUDA Graph throughput), and holds peak VRAM constant at `6316 MiB` with exact 4-slot Greedy-Decode Parity.
+On single-stream inference, our compiler-free binaries outperform `llama.cpp` by **1.08×–1.13×** on pure CPU (`39.91–41.65 tok/s` vs. `37.02 tok/s`), **1.21×–1.37×** on VRAM-resident GPU (`291.02–329.26 tok/s` vs. `241.15 tok/s`), against a `llama.cpp` baseline on the same machine, with the same quantization and a warm page cache. On Hybrid Split MoE the engine reaches **Throughput Parity** with `llama.cpp` (`0.85×–1.02×`: `15.26–18.29 tok/s` vs. `17.87 tok/s`, same weight placement, warm cache) with `~300 KiB` of code, zero toolchain, and a `6501 MiB` VRAM peak under a hard `<= 7639 MiB` ceiling (zero silent PCIe system-memory fallback). Hybrid prefill (`19.97 tok/s`) has no re-measured baseline. For multi-slot hybrid serving (`c = 4` concurrent requests), we introduce **32-byte `d_tok_pos` device-pointer indirection** across the four state-touching PTX kernels, enabling all concurrent slots to share a single startup-captured 64-graph set at **0 B additional graph VRAM per slot** and **+0.32 µs/token** overhead. Combined with expert-grouped batched prefill (`--prefill-chunk 64`), pinned host DMA staging, and immediate first-token SSE emission, `build/engine_serve` raises steady-state aggregate decode from `13.77 tok/s` to `15.98 tok/s` (matching single-slot CUDA Graph throughput), and holds peak VRAM constant at `6316 MiB` with exact 4-slot Greedy-Decode Parity.
 
 ### 1.3 Core Contributions
 1. **Strict Zero-Toolchain W^X ELF64 + PTX ISA 9.0 Synthesis**: Demonstrates that a complete multi-tier LLM inference engine and OpenAI-compatible HTTP/1.1 + SSE server can be emitted directly to static (`21 KiB`) and dynamic (`73–249 KiB`, `DT_NEEDED: libcuda.so.1` only, zero `libc.so.6`, zero `DT_VERNEED`) W^X ELF64 binaries using `18,362` lines of zero-dependency Python stdlib.
-2. **Hybrid Split MoE Architecture under Strict 8 GB VRAM Guards**: Combines deterministic VRAM-vs-DDR5 layer placement (`9` hot GPU expert layers + `31` zero-copy DDR5 `mmap` layers), `MADV_PAGEOUT` host page reclamation (`57×` fewer major page faults: `33,943 -> 598`), Q15 AVX2/AVX-VNNI (`vpdpwssd`) 4-row MoE microkernels (`IQ3_S`, `IQ4_XS`, `Q6_K`), `lock xadd` P/E-core work-stealing, coalesced `8320 B` pinned `DtoHAsync` DMA, and batched expert-grouped CPU prefill to achieve `3.80×` decode and `9.51×` prefill speedups over `llama.cpp`.
+2. **Hybrid Split MoE Architecture under Strict 8 GB VRAM Guards**: Combines deterministic VRAM-vs-DDR5 layer placement (`9` hot GPU expert layers + `31` zero-copy DDR5 `mmap` layers), `MADV_PAGEOUT` host page reclamation (`57×` fewer major page faults: `33,943 -> 598`), Q15 AVX2/AVX-VNNI (`vpdpwssd`) 4-row MoE microkernels (`IQ3_S`, `IQ4_XS`, `Q6_K`), `lock xadd` P/E-core work-stealing, coalesced `8320 B` pinned `DtoHAsync` DMA, and batched expert-grouped CPU prefill to reach **Throughput Parity** with `llama.cpp` in decode (`0.85×–1.02×`, same weight placement, warm cache). Prefill was not re-measured against a baseline.
 3. **Zero-VRAM-Overhead Shared CUDA Graphs via Device-Pointer Indirection**: Empirically compares per-slot CUDA Graph capture (`3.60 MiB/slot`, `4.20 ms/slot` stall) against 32-byte `d_tok_pos` device-pointer indirection across only 4 state-touching PTX kernels (`0 B/slot`, `0 ms` stall, `+0.32 µs/tok`), eliminating direct-launch decode penalties on slots `1..N-1` without duplicating graphs.
-4. **Compiler-Free Multi-Slot Serving & TTFT Optimization**: Implements raw Linux x86-64 `epoll`/`socket` non-blocking I/O, JSON parsing, multi-turn GGUF BPE chat framing, UTF-8 streaming SSE, hybrid batched prefill dispatch with per-slot RNG isolation, and immediate `SLOT_PREFILL -> SLOT_DECODE` first-token emission, cutting `c = 4` hybrid TTFT from `9124.55 ms` to `4793.94 ms`.
+4. **Compiler-Free Multi-Slot Serving & TTFT Optimization**: Implements raw Linux x86-64 `epoll`/`socket` non-blocking I/O, JSON parsing, multi-turn GGUF BPE chat framing, UTF-8 streaming SSE, hybrid batched prefill dispatch with per-slot RNG isolation, and immediate `SLOT_PREFILL -> SLOT_DECODE` first-token emission, which lowers `c = 4` hybrid TTFT (see Section 9 for the measured range).
 5. **Reproducible Parity & Hardware-Invariant Verification Methodology**: Introduces automated Zero-Toolchain binary auditing, 200 ms `nvidia-smi` VRAM/power/clock invariant guards, and exact character-level Greedy-Decode Parity gates across all tiers and concurrency levels, alongside a catalog of eight concrete systems traps (WSL2 CUDA `llama-bench` `-dev none`, Q15 vs. `int8` parity, `MADV_PAGEOUT`, WDDM unpinned DMA, deferred SSE emit).
 
 ---
@@ -140,7 +140,7 @@ The entire engine and verification suite comprise **19,486 lines** of zero-depen
 - Overlapped GPU shared-expert execution asynchronously on `cu_stream` with multi-threaded DDR5 CPU cold-expert execution.
 
 ### 5.4 Stage 3: Hybrid Throughput Push (`2dfb407`)
-Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`2.41×`) and prefill from `2.10 tok/s` to `19.97 tok/s` (`9.51×`):
+Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`2.41×`) and prefill from `2.10 tok/s` to `19.97 tok/s` (`9.51×` over the engine's own earlier slice, not over `llama.cpp`):
 1. **Q15 AVX2 MoE microkernels + `lock xadd` work-stealing + `MADV_PAGEOUT`**: Vectorized `IQ3_S`, `IQ4_XS`, and `Q6_K` (`blk.34/38/39`) as 4-row Q15 `vpmaddwd` kernels; replaced static partitioning with `lock xadd` work-stealing and a `40,000`-iter spin window to balance Raptor Lake P-cores and E-cores; called `madvise(MADV_PAGEOUT=21)` after GPU weight uploads to evict `5.8 GiB` of duplicated GPU-resident file pages from the Linux page cache, cutting major page faults **57×** (`33,943 -> 598`).
 2. **Segmented CUDA Graphs**: Captured `cu_graph_prefix` (`embed` + `9` GPU layers + `pre_moe[9]` + DtoH), `31` `cu_graph_shexp[L]`, `31` fused `cu_graph_step[L]` (`post_moe[L]` + `pre_moe[L+1]` + DtoH), and `cu_graph_last_logits` (`64` graphs total), collapsing ~555 per-token driver calls into `63` `cuGraphLaunch` calls.
 3. **Batched expert-grouped CPU prefill (`fn_prefill_batch_hybrid`)**: Allocates an `8 MiB` host RAM arena (`0 B` VRAM, chunks up to `64` tokens), groups prompt tokens by `(layer, expert_id)` so each DDR5 expert weight matrix streams once per layer and reuses L1d tiles across routed tokens, and reduces `pf_down_pair` in deterministic `k = 0..7` order for exact Greedy-Decode Parity.
@@ -179,7 +179,33 @@ Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`
 | Stage 1 (`cpu`, `-t 10`) | `build/engine` | `21 KiB` | `Qwen3-0.6B-Q8_0` | `37.02 tok/s` | `39.91 tok/s` (`41.65` peak) | **`1.08×–1.13×`** | `253.77 tok/s` (`pp128`) | `19.38–33.28 tok/s` (`B=1`) | — | `0 MiB` |
 | Stage 2A (`gpu`) | `build/engine_gpu` | `73 KiB` | `Qwen3-0.6B-Q8_0` | `241.15 tok/s` | `291.02 tok/s` (`329.26` peak) | **`1.21×–1.37×`** | `10,762.80 tok/s` | `396.55–415.97 tok/s` | — | `1,142 MiB` |
 | Stage 2A (`gpu`) | `build/engine_gpu` | `73 KiB` | `Qwen3-8B-Q4_K_M` | parity ref | PASS (2/2 exact) | — | — | — | — | `6,431 MiB` |
-| Stage 3 (`hybrid`, `-t 10`) | `build/engine_hybrid` | `169 KiB` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | `4.40 tok/s` | `16.71 tok/s` (`16.79` peak) | **`3.80×`** | `2.10 tok/s` | `19.97 tok/s` (`1.14–1.27 s`) | **`9.51×`** | `5,884 MiB` |
+| Stage 3 (`hybrid`, `-t 10`) | `build/engine_hybrid` | `169 KiB` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | `17.87 tok/s` | `16.71 tok/s` (`16.79` peak) | **`0.85×–1.02×`** (**Throughput Parity** vs. `17.87 tok/s`, same placement, warm cache; see 6.4.1) | not re-measured | `19.97 tok/s` (`1.14–1.27 s`) | not re-measured | `6,501 MiB` (`6,596` `nvidia-smi` peak) |
+
+### 6.2.1 Reconfirmação em 2026-12-04 (execução real em `bench/`)
+*(Lenovo LOQ 83UX, i7-13650HX + RTX 5050 8 GB, WSL2, driver `617.42`, `llama.cpp` `ac8e169`. Execução entre 18:47 e 18:55 (-03:00), em **Boost Session** (`state=boosted`, `--require-boost`). Telemetria: `0` throttles térmicos, `sw_power_cap` de `0` a `4` contagens, pico de `64 C`.)*
+
+| Tier | Comando | Execuções | Decode medido (`avg`) | Valor do dossiê | Veredito |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `cpu` | `prototype_harness.py --tier cpu --threads 10` | 5 | `36.50–40.69 tok/s` (média `39.04`) | `39.91 tok/s` | Dentro da faixa. O ganho contra `37.02 tok/s` varia de `0.99×` a `1.10×` por execução. |
+| `gpu` | `prototype_harness.py --tier gpu --threads 8` | 2 | `303.26` e `329.24 tok/s` (pico `333.33`) | `291.02` (pico `329.26`) | Dentro da faixa. O ganho é `1.26×–1.37×`. |
+| `hybrid` | `prototype_harness.py --tier hybrid --threads 10 --ctx 4096` | 3 | `15.26`, `18.29 tok/s` (cache quente) e `5.59 tok/s` (cache frio) | `16.71 tok/s` | Confirmado com cache quente. Prefill `20.48` e `22.23 tok/s` contra `19.97`. |
+
+- **Cache frio no `hybrid`:** a primeira execução leu o GGUF de `17.7 GB` do disco. Ela mediu `5.59 tok/s` de decode e `6.23 tok/s` de prefill. Rode uma execução de aquecimento antes de medir.
+- **Pico de VRAM do `hybrid` com `-t 10`:** o engine reporta `6501 MiB` (`vram_used_mib`) e o `nvidia-smi` mede `6596 MiB`. O valor anterior, `5884 MiB`, vem de antes do commit `ed96f22` e não reproduz. A tabela 6.2 e o `README.md` usam `6501 MiB`.
+- **Faixa do tier `gpu`:** `329.26 / 241.15 = 1.365`, então `1.37×` vale. O resumo dizia `1.32×` e agora diz `1.37×`.
+
+| `build/engine_serve` (`--slots 4`, `--ctx-size 4096`) | `c=1` | `c=2` | `c=4` | Valor do dossiê |
+| :--- | ---: | ---: | ---: | :--- |
+| `gpu`: decode agregado | `324.71 tok/s` | `326.66` | `313.27` | — |
+| `cpu` (`-t 10`): decode agregado | `41.03 tok/s` | `39.61` | `38.84` | — |
+| `hybrid` (`-t 14`): decode agregado | `17.08 tok/s` | `16.49` | `16.41` | `15.98` (`c=4`) |
+| `hybrid` (`-t 14`): TTFT médio | `1858.98 ms` | `2954.01` | `4955.20` | `4793.94 ms` (`c=4`) |
+| `hybrid` (`-t 10`): TTFT médio | `1939.45 ms` | `3032.19` | `5145.13` | `5210–5392 ms` (`c=4`) |
+| `hybrid`: pico de VRAM | `6316 MiB` | `6316` | `6316` | `6316 MiB` |
+
+- **Paridade com 4 slots:** `PASS` (exact Greedy-Decode Parity) nas execuções do tier `hybrid`.
+- **Limite de TTFT:** o `serve_harness.py --bench` aborta com `AssertionError: Section 9.3 hybrid c=4 TTFT ... > 4800 ms`. Isso ocorreu em três execuções (`5054.77`, `5145.13` e `4955.20 ms`). O valor `4793.94 ms` não reproduziu nesta data. O tier `hybrid` com `c=4` fica em `4955–5145 ms`, cerca de `3–7%` acima do dossiê.
+- **Por que `-t 14` não bate `4793.94 ms`:** o ruído de carga do host (neo4j, logflare e outros contêineres ativos) pode explicar a diferença. O dossiê já declara `~5–10%` de variância.
 
 ### 6.3 Table 2: Stage 1 Pure-CPU Thread Scaling (`Qwen3-0.6B-Q8_0`)
 *(Pure CPU `llama-bench` requires `-dev none -ngl 0`; `-t 16` without `-dev none` collapsed to `12.54 ± 4.24 tok/s` due to E-core/SMT contention)*
@@ -195,12 +221,33 @@ Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`
 ### 6.4 Table 3: Hybrid Split MoE Ablation Ladder (`Qwen3.6-35B-A3B-UD-IQ4_XS`)
 | Milestone | Key Optimization Added | Prefill (`pp`) | Decode (`tg`) | Peak VRAM | Major Page Faults / Notes |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `llama.cpp` baseline | `-ngl 99 -ot ".ffn_.*_exps.=CPU"` | `2.10 tok/s` | `4.40 tok/s` | `< 7639 MiB` | Reference baseline |
+| `llama.cpp` baseline (original, cache frio) | `-ngl 99 -ot ".ffn_.*_exps.=CPU"` (threads não registrados) | `2.10 tok/s` | `4.40 tok/s` | `< 7639 MiB` | Referência original. Não reproduz com cache quente (ver 6.4.1) |
+| `llama.cpp` baseline, 0 experts na GPU, cache quente (2026-12-04) | `-ngl 99 -ot ".ffn_.*_exps.=CPU" -t 10` | `12.9–19.8 tok/s` | `12.5–14.6 tok/s` (média `13.83`) | — | Mesmos 40 experts na DDR5. Ver 6.4.1 |
+| `llama.cpp` baseline, 9 camadas de experts na GPU, cache quente (2026-12-04) | `-ngl 99 --n-cpu-moe 31 -t 10` | `15.8–21.8 tok/s` | `17.5–18.5 tok/s` (média `17.87`) | `5938 MiB` (pico da execução) | Mesma colocação do engine. Ver 6.4.1 |
 | Stage 2B (`c7ba6db`) | Hybrid split (`9` GPU + `31` CPU), scalar/AVX2 FP32 CPU MoE, async `shexp` overlap | `~2.1 tok/s` (`10–12 s`) | `6.92–7.65 tok/s` | `5,878 MiB` | `33,943` major page faults before `MADV_PAGEOUT` |
 | Stage 3 Slice 1 | Q15 4-row AVX2 `vpmaddwd` MoE + `lock xadd` work-stealing + `MADV_PAGEOUT` | — | `~14+ tok/s` | `5,884 MiB` | Major faults dropped **57×** (`33,943 -> 598`) |
 | Stage 3 Slice 2 | Segmented CUDA Graphs (`64` graphs, `~555 -> 63` launches/tok) | `17.7 tok/s` (`1.41 s`) | `16.76 tok/s` | `5,884 MiB` | `tg_ms = 3818.8` (64 toks) |
-| Stage 3 Slice 3 (`2dfb407`) | Batched expert-grouped CPU prefill (`8 MiB` host arena, `<= 64` chunk) | **`19.97 tok/s`** (`1.18 s`) | **`16.71 tok/s`** | `5,884 MiB` | `9.51×` prefill, `3.80×` decode vs. `llama.cpp` |
+| Stage 3 Slice 3 (`2dfb407`) | Batched expert-grouped CPU prefill (`8 MiB` host arena, `<= 64` chunk) | **`19.97 tok/s`** (`1.18 s`) | **`16.71 tok/s`** | `5,884 MiB` | `9.51×` prefill over the previous slice. The `3.80×` decode vs. `llama.cpp` was retired (see 6.4.1). |
 | Stage 4 (`ed96f22`) | AVX-VNNI `vpdpwssd` + 64-bit grid packing + coalesced `8320 B` DtoH + `--chat` | `18.4–22.1 tok/s` (`-t 10..14`) | `15.4–20.4 tok/s` (`-t 10..14`) | `6,501–6,596 MiB` | Multi-turn KV/GDN reuse verified |
+
+### 6.4.1 Confirmação do baseline `llama.cpp` hybrid (2026-12-04)
+
+Execução real em **Boost Session** (`--require-boost`), na Lenovo LOQ 83UX, com `llama-cli` `0.8.0-dev` (commit `ac8e169`). O `bench/prototype_harness.py` e o engine usam o mesmo GGUF: `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (`QWEN36_MOE_MODEL`). O prompt é `cpu_caches`, com `-c 4096`, `-n 64`, `--temp 0 --top-k 1 --seed 0`. Cada variante rodou 3 vezes.
+
+| Variante | Linha de comando (`llama-cli`) | `tg` por execução (tok/s) | Média `tg` |
+| :--- | :--- | :--- | ---: |
+| `-ot`, `-t 8` (padrão do harness) | `-ngl 99 -ot ".ffn_.*_exps.=CPU" -t 8` | `5.0` (cache frio), `13.7`, `10.9` | `9.87` |
+| `-ot`, `-t 10` | `-ngl 99 -ot ".ffn_.*_exps.=CPU" -t 10` | `12.5`, `14.6`, `14.4` | `13.83` |
+| 9 camadas de experts na GPU, `-t 10` | `-ngl 99 --n-cpu-moe 31 -t 10` | `17.5`, `18.5`, `17.6` | `17.87` |
+
+Telemetria da execução: pico de `64 C`, `0` throttles, `sw_power_cap` igual a `0`, pico de VRAM de `5938 MiB`, SM de `2595 MHz`.
+
+Conclusões:
+- O baseline original de `4.40 tok/s` é compatível com a primeira execução, com cache de páginas frio (`5.0 tok/s`). Não confirmei a causa do número original. Com cache quente, o mesmo comando mede `13.83 tok/s` em `-t 10`.
+- O engine usa `-t 10`. O dossiê não registrava a contagem de threads do baseline. O harness usa `-t 8` por padrão.
+- Com a mesma colocação de pesos (9 camadas de experts na GPU) e `-t 10`, o `llama.cpp` mede `17.87 tok/s`. O engine hybrid mede `15.26–18.29 tok/s` com cache quente (seção 6.2.1). **O ganho de decode medido contra esse baseline é cerca de `0.85×–1.02×`, sem vantagem clara.**
+- O ganho de `3.80×` compara o engine em cache quente com o baseline em cache frio e com experts todos na CPU. Não use esse número sem essa ressalva.
+- O ganho de prefill (`9.51×`) não foi remedido. O `pp` do `llama-cli` com prompt curto varia de `1.7` a `21.8 tok/s` e não serve de baseline. Use um `llama-bench` com `pp` longo para medir.
 
 ### 6.5 Table 4: Multi-Slot Serving Benchmark (`build/engine_serve`, v1 vs. v2 Section 9)
 *(Measured via `bench/serve_harness.py --bench`, `ctx=4096`, `max_tokens=64`, greedy decode, `slots=4`)*
@@ -220,6 +267,8 @@ Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`
 | **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 10`, chunk=64, shared graphs + pinned DMA)** | **4** | **`5,392.06`** | **`16.40`** | **`6,316`** | Steady-state decode matches slot 0 |
 | **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **1** | **`1,938.26`** | **`13.91`** | **`6,316`** | 14 physical cores on i7-13650HX |
 | **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **4** | **`4,793.94`** | **`15.98`** | **`6,316`** | **`-47.5%` TTFT (`<= 4800 ms`), `0 B` extra graph VRAM** |
+
+*(O TTFT `4793.94 ms` e o corte de `-47.5%` vêm de uma execução. As reexecuções de 2026-12-04 mediram `4955–5145 ms` no `c=4` (seção 9). Use a faixa completa ao citar o TTFT.)*
 
 ### 6.6 Table 5: CUDA Graph Multi-Slot Strategy Microbenchmark (RTX 5050, CUDA 13.4)
 *(Direct `ctypes` probe against `/usr/lib/wsl/lib/libcuda.so.1`: 10 slots × (115-node prefix + 30× 12-node step graphs = 310 graphs, 4,750 nodes) and 10,000 iterations of `cuMemcpyHtoDAsync_v2`)*

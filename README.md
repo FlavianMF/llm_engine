@@ -24,7 +24,9 @@ python3 src/emit_serve.py                    # build/engine_serve  (OpenAI HTTP/
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Stage 1 (`cpu`) | `build/engine` | `Qwen3-0.6B-Q8_0` | PASS (2/2) | `0 MiB` | `19.38–33.28 tok/s` | `39.91 tok/s` avg | `1.08x` |
 | Stage 2A (`gpu`) | `build/engine_gpu` | `Qwen3-0.6B-Q8_0` | PASS (2/2) | `1142 MiB` | `396.55–415.97 tok/s` | `291.02 tok/s` avg | `1.21x` |
-| Stage 3 (`hybrid`) | `build/engine_hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | PASS (2/2) | `5884 MiB` | `19.97 tok/s` (`1.14–1.27 s`) | `16.71 tok/s` avg (`16.79` peak) | `3.80x` decode, `9.51x` prefill |
+| Stage 3 (`hybrid`) | `build/engine_hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | PASS (2/2) | `6501 MiB` | `19.97 tok/s` (`1.14–1.27 s`) | `16.71 tok/s` avg (`16.79` peak) | Throughput Parity (`0.85x–1.02x` decode vs. `17.87 tok/s`, same placement, warm cache), prefill not re-measured |
+
+Baseline: `llama.cpp` on the same machine, same quantization, warm page cache. `Throughput Parity` means the engine's decode `tok/s` falls within the measured range of that baseline (not token-exact parity, which the `Parity` column covers).
 
 ## Verify
 
@@ -110,5 +112,3 @@ python3 bench/serve_harness.py --boost --require-boost --llm-boost-dir ../llm-bo
 python3 bench/run_engine.py --boost --require-boost serve models/Qwen3-0.6B-Q8_0.gguf --tier gpu --slots 2
 python3 bench/run_engine.py --boost hybrid -- -m models/Qwen3-0.6B-Q8_0.gguf --chat
 ```
-
-

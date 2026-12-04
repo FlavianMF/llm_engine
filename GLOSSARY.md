@@ -32,6 +32,10 @@ _Avoid_: Reference run, target score
 Exact token sequence match (or bounded logit tolerance) under greedy decoding against the **Benchmark Baseline** on the same GGUF file.
 _Avoid_: Accuracy check, output sanity
 
+**Throughput Parity**:
+The engine's decode speed (tokens/sec) falls within the measured range of the **Benchmark Baseline** (`0.85×–1.02×`) under the same weight placement and a warm page cache. It says nothing about token correctness.
+_Avoid_: Parity (alone), speedup, equal performance
+
 **Boost Companion**:
 An optional external host-side utility that switches laptop power and thermal profiles on behalf of the Python tooling layer.
 _Avoid_: PowerShell wrapper, boost script
