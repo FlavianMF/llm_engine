@@ -1,6 +1,6 @@
 # Academic Paper Dossier: Zero-Toolchain Raw Machine Code Local LLM Inference & Multi-Slot Hybrid MoE Serving
 
-> **Purpose**: Comprehensive, fact-verified technical dossier aggregating all architecture specifications, hardware profiles, kernel designs, ablation studies, benchmark results, engineering traps, and chronological development provenance across all 14 engineering sessions (`2026-12-03` – `2026-12-04`) and 8 git commits (`2add9d5` – `6d79228`) for authoring an academic systems paper (target venues: SOSP, OSDI, ASPLOS, MLSys, CGO, EuroSys).
+> **Purpose**: Comprehensive, fact-verified technical dossier aggregating all architecture specifications, hardware profiles, kernel designs, ablation studies, benchmark results, engineering traps, and chronological development provenance across all 14 engineering sessions (`2026-12-03` – `2026-12-04`) and 8 git commits (`63be0ab` – `f2d0bbb`) for authoring an academic systems paper (target venues: SOSP, OSDI, ASPLOS, MLSys, CGO, EuroSys).
 
 ---
 
@@ -125,35 +125,35 @@ The entire engine and verification suite comprise **19,486 lines** of zero-depen
 
 ## 5. Multi-Tier Engine Evolution (Stages 1–4 & Serve v1–v2)
 
-### 5.1 Stage 1: Pure CPU AVX2 (`build/engine`, commit `ad8f410`)
+### 5.1 Stage 1: Pure CPU AVX2 (`build/engine`, commit `1a7e08d`)
 - **Q15 (`int16`) vs. `int8` activations**: Adopted per-block Q15 (`int16`) activation quantization with 4-row-tiled AVX2 `vpmaddwd` (`i16 × i16 -> i32`) and `prefetchnta` 2–4 blocks ahead. This avoids the logit drift observed with `int8` activations in `machine-code-llm-battle` while staying memory-bandwidth-bound.
 - **Hybrid-aware WSL2 threading**: Persistent `clone` worker pool pinned to even vCPUs (`0, 2, ..., 18`) first via `sched_setaffinity` (avoiding virtual SMT contention on the 10 Hyper-V core pairs), static 4-row-aligned partitions, fused QKV and Gate+Up+SwiGLU barriers, and adaptive `3000`-iteration `pause` spin before `FUTEX_WAIT_PRIVATE`.
 
-### 5.2 Stage 2A: RTX 5050 VRAM-Resident GPU (`build/engine_gpu`, commit `e877033`)
+### 5.2 Stage 2A: RTX 5050 VRAM-Resident GPU (`build/engine_gpu`, commit `3c29e4f`)
 - Embedded 13 PTX ISA 9.0 kernels (`src/ptx_kernels.py`), contiguous GGUF-to-GDDR7 weight upload, double-precision host RoPE table upload, GPU-side argmax (`argmax_f32`), and full-pass CUDA Graph capture (`cu_graph_decode`, `cu_graph_prefill`).
 - Verified both `Qwen3-0.6B-Q8_0` (`1142 MiB` VRAM, up to `329.26 tok/s`) and `Qwen3-8B-Q4_K_M` (`6431 MiB` VRAM, exact greedy parity, plus fail-fast verification at `-c 65536`).
 
-### 5.3 Stage 2B: Hybrid Split MoE (`build/engine_hybrid`, commit `c7ba6db`)
+### 5.3 Stage 2B: Hybrid Split MoE (`build/engine_hybrid`, commit `e9c5679`)
 - Targeted `Qwen3.6-35B-A3B-UD-IQ4_XS` (`qwen35moe`: `40` layers = `30` Gated DeltaNet recurrent SSM + `10` Full Attention `head_dim=256` gated GQA, `d_model=2048`, `256` routed experts with `top_k=8`, `d_ff_exp=512`, `248,320` vocab).
 - Authored 12 additional PTX ISA 9.0 kernels (`src/ptx_moe_kernels.py`), bringing the engine to **25 hand-authored PTX kernels**.
 - **Deterministic placement planner**: Queries live `cuMemGetInfo_v2` before placing each layer's routed experts; keeps all non-expert tensors (embeddings, LM head, norms, attention, GDN weights/states, FP16 KV cache, routers, shared experts) plus `9` routed-expert layers in GDDR7 (`5789–5884 MiB`), leaving `31` cold routed-expert layers zero-copy in DDR5 `mmap`. Only `8 KiB` (`d_model` FP32) activations and `64 B` top-8 router outputs cross PCIe per layer—never expert weights.
 - Overlapped GPU shared-expert execution asynchronously on `cu_stream` with multi-threaded DDR5 CPU cold-expert execution.
 
-### 5.4 Stage 3: Hybrid Throughput Push (`2dfb407`)
+### 5.4 Stage 3: Hybrid Throughput Push (`a4b7e60`)
 Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`2.41×`) and prefill from `2.10 tok/s` to `19.97 tok/s` (`9.51×` over the engine's own earlier slice, not over `llama.cpp`):
 1. **Q15 AVX2 MoE microkernels + `lock xadd` work-stealing + `MADV_PAGEOUT`**: Vectorized `IQ3_S`, `IQ4_XS`, and `Q6_K` (`blk.34/38/39`) as 4-row Q15 `vpmaddwd` kernels; replaced static partitioning with `lock xadd` work-stealing and a `40,000`-iter spin window to balance Raptor Lake P-cores and E-cores; called `madvise(MADV_PAGEOUT=21)` after GPU weight uploads to evict `5.8 GiB` of duplicated GPU-resident file pages from the Linux page cache, cutting major page faults **57×** (`33,943 -> 598`).
 2. **Segmented CUDA Graphs**: Captured `cu_graph_prefix` (`embed` + `9` GPU layers + `pre_moe[9]` + DtoH), `31` `cu_graph_shexp[L]`, `31` fused `cu_graph_step[L]` (`post_moe[L]` + `pre_moe[L+1]` + DtoH), and `cu_graph_last_logits` (`64` graphs total), collapsing ~555 per-token driver calls into `63` `cuGraphLaunch` calls.
 3. **Batched expert-grouped CPU prefill (`fn_prefill_batch_hybrid`)**: Allocates an `8 MiB` host RAM arena (`0 B` VRAM, chunks up to `64` tokens), groups prompt tokens by `(layer, expert_id)` so each DDR5 expert weight matrix streams once per layer and reuses L1d tiles across routed tokens, and reduces `pf_down_pair` in deterministic `k = 0..7` order for exact Greedy-Decode Parity.
 4. **Unified 3-Tier Harness**: Extended `bench/prototype_harness.py` with `--model-profile qwen36-moe` and `llama-cli -ot ".ffn_.*_exps.=CPU"` baselines.
 
-### 5.5 Stage 4: AVX-VNNI, Coalesced DMA, Sampling & Chat (`ed96f22`)
+### 5.5 Stage 4: AVX-VNNI, Coalesced DMA, Sampling & Chat (`2af324f`)
 - **AVX-VNNI (`vpdpwssd`) + 64-bit grid packing (`vmovq`/`vpinsrq`)**: Replaced `vpmaddwd` + `vpaddd` in `IQ3_S` and `IQ4_XS` CPU MoE kernels with single-instruction `vpdpwssd` (`VEX.256.66.0F38.W0 52 /r`) and halved Port-5 grid-pack transfers.
 - **Coalesced `8320 B` pinned `DtoHAsync` DMA**: Placed `d_xb (+0)`, `d_topk_ids (+8192)`, and `d_topk_w (+8256)` contiguously to match `64 KiB` pinned `h_staging`, collapsing three per-layer DtoH transfers into one graph node.
 - **Nucleus sampling & interactive `--chat`**: Added `--temp`, `--top-p`, `--seed`, and multi-turn `--chat` with KV/GDN state persistence across turns.
 
-### 5.6 Multi-Slot OpenAI API Server (`build/engine_serve`, commits `fa340a0` & `6d79228`)
-- **v1 (`fa340a0`)**: Unified all three execution tiers (`cpu`, `gpu`, `hybrid`) in one `249 KiB` dynamic W^X ELF64 binary with lazy `cuInit` (`0 MiB` VRAM on `cpu`), raw Linux `epoll`/`socket` non-blocking server, HTTP/1.1 + CORS + JSON parser + UTF-8 buffered SSE streaming, dynamic `fn_ht_lookup_tok` multi-turn Qwen3/3.6 chat framing, eager multi-slot KV/GDN allocation (`MAX_SLOTS=16`), and `EPOLLRDHUP`/`MSG_NOSIGNAL`/`10 s` `EPOLLOUT` slot reclamation.
-- **v2 Hybrid Multi-Slot Optimization (`6d79228`, `docs/serve-spec.md` Section 9)**:
+### 5.6 Multi-Slot OpenAI API Server (`build/engine_serve`, commits `79f2532` & `f2d0bbb`)
+- **v1 (`79f2532`)**: Unified all three execution tiers (`cpu`, `gpu`, `hybrid`) in one `249 KiB` dynamic W^X ELF64 binary with lazy `cuInit` (`0 MiB` VRAM on `cpu`), raw Linux `epoll`/`socket` non-blocking server, HTTP/1.1 + CORS + JSON parser + UTF-8 buffered SSE streaming, dynamic `fn_ht_lookup_tok` multi-turn Qwen3/3.6 chat framing, eager multi-slot KV/GDN allocation (`MAX_SLOTS=16`), and `EPOLLRDHUP`/`MSG_NOSIGNAL`/`10 s` `EPOLLOUT` slot reclamation.
+- **v2 Hybrid Multi-Slot Optimization (`f2d0bbb`, `docs/serve-spec.md` Section 9)**:
   - **Root cause of v1 bottleneck**: In v1, `cu_graph_prefix` and `cu_graph_step[L]` baked slot 0's `d_kv_cache`, `d_ssm_state`, and `d_conv_state` pointers by value, forcing slots `1..N-1` onto a direct-launch fallback (`.sft_hyb_direct`, `~75.7 ms/tok` vs. `63.5 ms/tok`), while hybrid prefill ran token-by-token (`--prefill-chunk 16`) with deferred first-token SSE emission (`c = 4` TTFT = `9124.55 ms`).
   - **Device-pointer indirection (Option B)**: Widened `d_tok_pos` / `h_tok_pos` from `8 B` to `32 B` (`+0: u32 tok_id`, `+4: u32 pos`, `+8: u64 d_kv_cache`, `+16: u64 d_ssm_state`, `+24: u64 d_conv_state`), updated only the **4 state-touching PTX kernels** (`gdn_conv1d_silu`, `gdn_recurrence`, `split_qg_qknorm_rope_kv`, `gqa_attention_fp16_hd256_gated`) and their 4 call sites in `fn_h_rec_pre_moe` to pass layer byte offsets and add the base pointer loaded from `d_tok_pos`, and deleted `.sft_hyb_direct` (~85 lines). All slots `0..N-1` share the single startup-captured `64`-graph set at **`0 B` extra graph VRAM/slot**.
   - **Hybrid batched prefill & immediate first-token emit**: Defaulted `--prefill-chunk` to `64` on `hybrid` (`16` on `cpu`/`gpu`), added `fn_serve_prefill_hybrid` (`batch_len = min(remaining, cfg_prefill_chunk, 64)`, `batch_len == 1 -> fn_serve_forward_token`, per-slot sampling sync & `S_SEED` write-back), pinned `pf_x`/`pf_xb`/`pf_shexp` (`1.5 MiB` via `cuMemHostAlloc`, `0 B` VRAM) to eliminate 6,045 unpinned WDDM DMAs per chunk, and emitted `S_NEXT_TOK` immediately on `SLOT_PREFILL -> SLOT_DECODE` before advancing to the next round-robin slot.
@@ -191,7 +191,7 @@ Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`
 | `hybrid` | `prototype_harness.py --tier hybrid --threads 10 --ctx 4096` | 3 | `15.26`, `18.29 tok/s` (cache quente) e `5.59 tok/s` (cache frio) | `16.71 tok/s` | Confirmado com cache quente. Prefill `20.48` e `22.23 tok/s` contra `19.97`. |
 
 - **Cache frio no `hybrid`:** a primeira execução leu o GGUF de `17.7 GB` do disco. Ela mediu `5.59 tok/s` de decode e `6.23 tok/s` de prefill. Rode uma execução de aquecimento antes de medir.
-- **Pico de VRAM do `hybrid` com `-t 10`:** o engine reporta `6501 MiB` (`vram_used_mib`) e o `nvidia-smi` mede `6596 MiB`. O valor anterior, `5884 MiB`, vem de antes do commit `ed96f22` e não reproduz. A tabela 6.2 e o `README.md` usam `6501 MiB`.
+- **Pico de VRAM do `hybrid` com `-t 10`:** o engine reporta `6501 MiB` (`vram_used_mib`) e o `nvidia-smi` mede `6596 MiB`. O valor anterior, `5884 MiB`, vem de antes do commit `2af324f` e não reproduz. A tabela 6.2 e o `README.md` usam `6501 MiB`.
 - **Faixa do tier `gpu`:** `329.26 / 241.15 = 1.365`, então `1.37×` vale. O resumo dizia `1.32×` e agora diz `1.37×`.
 
 | `build/engine_serve` (`--slots 4`, `--ctx-size 4096`) | `c=1` | `c=2` | `c=4` | Valor do dossiê |
@@ -224,11 +224,11 @@ Four vertical slices boosted hybrid decode from `6.92 tok/s` to `16.71 tok/s` (`
 | `llama.cpp` baseline (original, cache frio) | `-ngl 99 -ot ".ffn_.*_exps.=CPU"` (threads não registrados) | `2.10 tok/s` | `4.40 tok/s` | `< 7639 MiB` | Referência original. Não reproduz com cache quente (ver 6.4.1) |
 | `llama.cpp` baseline, 0 experts na GPU, cache quente (2026-12-04) | `-ngl 99 -ot ".ffn_.*_exps.=CPU" -t 10` | `12.9–19.8 tok/s` | `12.5–14.6 tok/s` (média `13.83`) | — | Mesmos 40 experts na DDR5. Ver 6.4.1 |
 | `llama.cpp` baseline, 9 camadas de experts na GPU, cache quente (2026-12-04) | `-ngl 99 --n-cpu-moe 31 -t 10` | `15.8–21.8 tok/s` | `17.5–18.5 tok/s` (média `17.87`) | `5938 MiB` (pico da execução) | Mesma colocação do engine. Ver 6.4.1 |
-| Stage 2B (`c7ba6db`) | Hybrid split (`9` GPU + `31` CPU), scalar/AVX2 FP32 CPU MoE, async `shexp` overlap | `~2.1 tok/s` (`10–12 s`) | `6.92–7.65 tok/s` | `5,878 MiB` | `33,943` major page faults before `MADV_PAGEOUT` |
+| Stage 2B (`e9c5679`) | Hybrid split (`9` GPU + `31` CPU), scalar/AVX2 FP32 CPU MoE, async `shexp` overlap | `~2.1 tok/s` (`10–12 s`) | `6.92–7.65 tok/s` | `5,878 MiB` | `33,943` major page faults before `MADV_PAGEOUT` |
 | Stage 3 Slice 1 | Q15 4-row AVX2 `vpmaddwd` MoE + `lock xadd` work-stealing + `MADV_PAGEOUT` | — | `~14+ tok/s` | `5,884 MiB` | Major faults dropped **57×** (`33,943 -> 598`) |
 | Stage 3 Slice 2 | Segmented CUDA Graphs (`64` graphs, `~555 -> 63` launches/tok) | `17.7 tok/s` (`1.41 s`) | `16.76 tok/s` | `5,884 MiB` | `tg_ms = 3818.8` (64 toks) |
-| Stage 3 Slice 3 (`2dfb407`) | Batched expert-grouped CPU prefill (`8 MiB` host arena, `<= 64` chunk) | **`19.97 tok/s`** (`1.18 s`) | **`16.71 tok/s`** | `5,884 MiB` | `9.51×` prefill over the previous slice. The `3.80×` decode vs. `llama.cpp` was retired (see 6.4.1). |
-| Stage 4 (`ed96f22`) | AVX-VNNI `vpdpwssd` + 64-bit grid packing + coalesced `8320 B` DtoH + `--chat` | `18.4–22.1 tok/s` (`-t 10..14`) | `15.4–20.4 tok/s` (`-t 10..14`) | `6,501–6,596 MiB` | Multi-turn KV/GDN reuse verified |
+| Stage 3 Slice 3 (`a4b7e60`) | Batched expert-grouped CPU prefill (`8 MiB` host arena, `<= 64` chunk) | **`19.97 tok/s`** (`1.18 s`) | **`16.71 tok/s`** | `5,884 MiB` | `9.51×` prefill over the previous slice. The `3.80×` decode vs. `llama.cpp` was retired (see 6.4.1). |
+| Stage 4 (`2af324f`) | AVX-VNNI `vpdpwssd` + 64-bit grid packing + coalesced `8320 B` DtoH + `--chat` | `18.4–22.1 tok/s` (`-t 10..14`) | `15.4–20.4 tok/s` (`-t 10..14`) | `6,501–6,596 MiB` | Multi-turn KV/GDN reuse verified |
 
 ### 6.4.1 Confirmação do baseline `llama.cpp` hybrid (2026-12-04)
 
@@ -254,19 +254,19 @@ Conclusões:
 
 | Tier | Model | Version | Concurrency | Avg TTFT (ms) | Aggregate Decode (tok/s) | Peak VRAM (MiB) | Notes |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 1 | `88.62` | `323.66` | `2,488` | Lazy per-slot CUDA Graph |
-| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 2 | `179.93` | `320.30` | `2,488` | — |
-| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 4 | `298.89` | `235.71` | `2,488` | — |
-| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 1 | `795.29` | `33.43` | `0` | Lazy `cuInit` verified |
-| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 2 | `1,664.29` | `38.27` | `0` | — |
-| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`fa340a0`) | 4 | `2,902.18` | `31.33` | `0` | — |
-| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`fa340a0`, `-t 10`, chunk=16, direct slots 1..3) | 1 | `2,429.17` | `15.76` | `6,316` | Slot 0 graph, 1-tok prefill |
-| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`fa340a0`, `-t 10`, chunk=16, direct slots 1..3) | 2 | `4,675.91` | `14.69` | `6,316` | Direct-launch penalty on slot 1 |
-| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`fa340a0`, `-t 10`, chunk=16, direct slots 1..3) | 4 | `9,124.55` | `13.77` | `6,316` | Deferred 1st-tok emit + direct slots 1..3 |
-| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 10`, chunk=64, shared graphs + pinned DMA)** | **1** | **`2,056.29`** | **`14.47`** | **`6,316`** | 4-slot greedy parity PASS |
-| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 10`, chunk=64, shared graphs + pinned DMA)** | **4** | **`5,392.06`** | **`16.40`** | **`6,316`** | Steady-state decode matches slot 0 |
-| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **1** | **`1,938.26`** | **`13.91`** | **`6,316`** | 14 physical cores on i7-13650HX |
-| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`6d79228`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **4** | **`4,793.94`** | **`15.98`** | **`6,316`** | **`-47.5%` TTFT (`<= 4800 ms`), `0 B` extra graph VRAM** |
+| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 1 | `88.62` | `323.66` | `2,488` | Lazy per-slot CUDA Graph |
+| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 2 | `179.93` | `320.30` | `2,488` | — |
+| `gpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 4 | `298.89` | `235.71` | `2,488` | — |
+| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 1 | `795.29` | `33.43` | `0` | Lazy `cuInit` verified |
+| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 2 | `1,664.29` | `38.27` | `0` | — |
+| `cpu` | `Qwen3-0.6B-Q8_0` | v1 (`79f2532`) | 4 | `2,902.18` | `31.33` | `0` | — |
+| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`79f2532`, `-t 10`, chunk=16, direct slots 1..3) | 1 | `2,429.17` | `15.76` | `6,316` | Slot 0 graph, 1-tok prefill |
+| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`79f2532`, `-t 10`, chunk=16, direct slots 1..3) | 2 | `4,675.91` | `14.69` | `6,316` | Direct-launch penalty on slot 1 |
+| `hybrid` | `Qwen3.6-35B-A3B-UD-IQ4_XS` | v1 (`79f2532`, `-t 10`, chunk=16, direct slots 1..3) | 4 | `9,124.55` | `13.77` | `6,316` | Deferred 1st-tok emit + direct slots 1..3 |
+| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`f2d0bbb`, `-t 10`, chunk=64, shared graphs + pinned DMA)** | **1** | **`2,056.29`** | **`14.47`** | **`6,316`** | 4-slot greedy parity PASS |
+| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`f2d0bbb`, `-t 10`, chunk=64, shared graphs + pinned DMA)** | **4** | **`5,392.06`** | **`16.40`** | **`6,316`** | Steady-state decode matches slot 0 |
+| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`f2d0bbb`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **1** | **`1,938.26`** | **`13.91`** | **`6,316`** | 14 physical cores on i7-13650HX |
+| **`hybrid`** | **`Qwen3.6-35B-A3B-UD-IQ4_XS`** | **v2 (`f2d0bbb`, `-t 14`, chunk=64, shared graphs + pinned DMA)** | **4** | **`4,793.94`** | **`15.98`** | **`6,316`** | **`-47.5%` TTFT (`<= 4800 ms`), `0 B` extra graph VRAM** |
 
 *(O TTFT `4793.94 ms` e o corte de `-47.5%` vêm de uma execução. As reexecuções de 2026-12-04 mediram `4955–5145 ms` no `c=4` (seção 9). Use a faixa completa ao citar o TTFT.)*
 
@@ -317,15 +317,15 @@ Conclusões:
 ### 8.1 Git Commit & 14-Session Engineering Ledger
 | Commit | Date (UTC) | Sessions | Milestone | Diff Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| `2add9d5` | `2026-12-03` | `d9bf30b8`, `070a980e`, `c4893669` | Wayfinder research, `llama.cpp` baselines, `docs/spec.md`, `GLOSSARY.md`, `prototype_harness.py` | 17 files, `+1052` |
-| `ad8f410` | `2026-12-04` | `335ec733` | Stage 1: Raw x86-64/AVX2 static ELF64 CPU engine (`build/engine`, `21 KiB`) | 7 files, `+4442` |
-| `e877033` | `2026-12-04` | `b9a47050` | Stage 2A: Dynamic ELF64 + `libcuda.so.1` GOT + 13 PTX ISA 9.0 kernels (`build/engine_gpu`, `73 KiB`) | 7 files, `+3423/-8` |
-| `c7ba6db` | `2026-12-04` | `31b2795b` | Stage 2B: Hybrid Split MoE (`Qwen3.6-35B-A3B`, 12 MoE/GDN PTX kernels, `build/engine_hybrid`) | 11 files, `+4238/-169` |
-| `2dfb407` | `2026-12-04` | `2f30ec31` | Stage 3: Q15 AVX2 MoE, `MADV_PAGEOUT`, CUDA Graphs, batched expert-grouped prefill, unified harness | 7 files, `+2056/-533` |
-| `8fc985a` | `2026-12-04` | `2f30ec31` | `README.md` build instructions & unified 3-tier benchmark results | 1 file, `+34` |
-| `ed96f22` | `2026-12-04` | `2f30ec31` | Stage 4: AVX-VNNI `vpdpwssd`, coalesced `8320 B` DtoH DMA, top-p sampling, `--chat` loop | 6 files, `+451/-55` |
-| `fa340a0` | `2026-12-04` | `2f30ec31`, `dc3465f7`, `cabf0d2d`, `8148781b`, `278c9620`, `82da29cd` | Serve v1: Unified 3-tier `build/engine_serve` (`249 KiB`), OpenAI HTTP/1.1 + SSE, `serve_harness.py` | 22 files, `+5687/-9` |
-| `6d79228` | `2026-12-04` | `2ae85cf4`, `32ece8a7` | Serve v2 (Section 9): 32 B `d_tok_pos` shared CUDA graphs, hybrid batched prefill, pinned DMA, immediate 1st-token emit | 14 files, `+536/-132` |
+| `63be0ab` | `2026-12-03` | `d9bf30b8`, `070a980e`, `c4893669` | Wayfinder research, `llama.cpp` baselines, `docs/spec.md`, `GLOSSARY.md`, `prototype_harness.py` | 17 files, `+1052` |
+| `1a7e08d` | `2026-12-04` | `335ec733` | Stage 1: Raw x86-64/AVX2 static ELF64 CPU engine (`build/engine`, `21 KiB`) | 7 files, `+4442` |
+| `3c29e4f` | `2026-12-04` | `b9a47050` | Stage 2A: Dynamic ELF64 + `libcuda.so.1` GOT + 13 PTX ISA 9.0 kernels (`build/engine_gpu`, `73 KiB`) | 7 files, `+3423/-8` |
+| `e9c5679` | `2026-12-04` | `31b2795b` | Stage 2B: Hybrid Split MoE (`Qwen3.6-35B-A3B`, 12 MoE/GDN PTX kernels, `build/engine_hybrid`) | 11 files, `+4238/-169` |
+| `a4b7e60` | `2026-12-04` | `2f30ec31` | Stage 3: Q15 AVX2 MoE, `MADV_PAGEOUT`, CUDA Graphs, batched expert-grouped prefill, unified harness | 7 files, `+2056/-533` |
+| `9cf88b4` | `2026-12-04` | `2f30ec31` | `README.md` build instructions & unified 3-tier benchmark results | 1 file, `+34` |
+| `2af324f` | `2026-12-04` | `2f30ec31` | Stage 4: AVX-VNNI `vpdpwssd`, coalesced `8320 B` DtoH DMA, top-p sampling, `--chat` loop | 6 files, `+451/-55` |
+| `79f2532` | `2026-12-04` | `2f30ec31`, `dc3465f7`, `cabf0d2d`, `8148781b`, `278c9620`, `82da29cd` | Serve v1: Unified 3-tier `build/engine_serve` (`249 KiB`), OpenAI HTTP/1.1 + SSE, `serve_harness.py` | 22 files, `+5687/-9` |
+| `f2d0bbb` | `2026-12-04` | `2ae85cf4`, `32ece8a7` | Serve v2 (Section 9): 32 B `d_tok_pos` shared CUDA graphs, hybrid batched prefill, pinned DMA, immediate 1st-token emit | 14 files, `+536/-132` |
 
 ### 8.2 Exact Reproduction Commands
 ```bash
