@@ -700,13 +700,17 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.lea(RCX, mem(RAX, 46144))
     a.mov_mem_r64(rip("h_tok_pos"), RCX)
 
-    # 11b. Allocate 8 MiB host RAM arena for Slice 3 batched expert-grouped prefill (zero VRAM)
-    a.mov_r32_imm32(RDI, 8 * 1024 * 1024)
+    # 11b. Allocate pinned host RAM (1.5 MiB, zero VRAM) for DMA-heavy pf_x/pf_xb/pf_shexp,
+    # and 7 MiB anonymous host RAM for the remaining Slice 3 prefill arena
+    a.mov_r32_imm32(RDI, 3 * 512 * 1024)
+    a.call("fn_gpu_host_alloc")
+    for sym in ("pf_x", "pf_xb", "pf_shexp"):
+        a.mov_mem_r64(rip(sym), RAX)
+        a.add_r64_imm(RAX, 512 * 1024)
+
+    a.mov_r32_imm32(RDI, 7 * 1024 * 1024)
     a.call("fn_mmap_anon")
     pf_bufs = [
-        ("pf_x", 512 * 1024),
-        ("pf_xb", 512 * 1024),
-        ("pf_shexp", 512 * 1024),
         ("pf_moe_out", 512 * 1024),
         ("pf_ids", 4096),
         ("pf_w", 4096),
@@ -994,7 +998,6 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
 
     a.mov_r64_mem(RBX, rip("conv_state_stride"))
     a.imul_r64_r64(RBX, R15)
-    a.add_r64_mem(RBX, rip("d_conv_state"))
 
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_qkv_mixed"));             a.mov_mem_r64(mem(R10, 0), RAX)
@@ -1006,6 +1009,7 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.mov_r64_mem(RAX, rip("m_conv_channels"));         a.mov_mem_r64(mem(R10, 48), RAX)
     a.lea(RSI, mem(RAX, 255))
     a.shr_r64_imm(RSI, 8)
+    a.mov_r64_mem(RAX, rip("d_tok_pos"));               a.mov_mem_r64(mem(R10, 56), RAX)
     a.mov_r64_mem(RDI, rip("kf_gdn_conv1d_silu"))
     a.mov_r32_imm32(RDX, 1)
     a.mov_r32_imm32(RCX, 256)
@@ -1044,7 +1048,6 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
 
     a.mov_r64_mem(RBX, rip("ssm_state_stride"))
     a.imul_r64_r64(RBX, R15)
-    a.add_r64_mem(RBX, rip("d_ssm_state"))
 
     a.lea(R10, rip("k_args"))
     a.mov_mem_r64(mem(R10, 0), RBX)
@@ -1055,6 +1058,7 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.mov_r64_mem(RAX, rip("d_gdn_beta"));  a.mov_mem_r64(mem(R10, 40), RAX)
     a.mov_r64_mem(RAX, rip("d_gdn_out"));   a.mov_mem_r64(mem(R10, 48), RAX)
     a.mov_r64_mem(RAX, rip("m_gdn_scale")); a.mov_mem_r64(mem(R10, 56), RAX)
+    a.mov_r64_mem(RAX, rip("d_tok_pos"));   a.mov_mem_r64(mem(R10, 64), RAX)
     a.mov_r64_mem(RDI, rip("kf_gdn_recurrence"))
     a.mov_r64_mem(RSI, rip("m_ssm_dt_rank"))
     a.mov_r32_imm32(RDX, 1)
@@ -1113,7 +1117,6 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
 
     a.mov_r64_mem(RBX, rip("kv_layer_stride"))
     a.imul_r64_r64(RBX, R15)
-    a.add_r64_mem(RBX, rip("d_kv_cache"))
     a.mov_r64_r64(R15, RBX)
     a.add_r64_mem(R15, rip("kv_kv_stride"))
 
@@ -1716,15 +1719,18 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.sub_r64_imm(RSP, 24)  # [rsp+8]=compute_logits, RSP%16==0
     a.mov_mem_r64(mem(RSP, 8), RDX)
 
-    # 1. Pack [tok_id, pos] into pinned h_tok_pos -> d_tok_pos async
+    # 1. Pack 32B [tok_id, pos, d_kv_cache, d_ssm_state, d_conv_state] into pinned h_tok_pos -> d_tok_pos async
     a.mov_r64_mem(R8, rip("h_tok_pos"))
     a.mov_mem_r32(mem(R8, 0), RDI)
     a.mov_mem_r32(mem(R8, 4), RSI)
+    a.mov_r64_mem(RAX, rip("d_kv_cache"));   a.mov_mem_r64(mem(R8, 8), RAX)
+    a.mov_r64_mem(RAX, rip("d_ssm_state"));  a.mov_mem_r64(mem(R8, 16), RAX)
+    a.mov_r64_mem(RAX, rip("d_conv_state")); a.mov_mem_r64(mem(R8, 24), RAX)
 
     _prof_start()
     a.mov_r64_mem(RDI, rip("d_tok_pos"))
     a.mov_r64_mem(RSI, rip("h_tok_pos"))
-    a.mov_r32_imm32(RDX, 8)
+    a.mov_r32_imm32(RDX, 32)
     a.call("fn_gpu_htod_async")
 
     # 2. Launch captured prefix graph (embed + layers 0..n_gpu-1 + pre_moe[n_gpu] + 3x DtoH)
@@ -1903,10 +1909,13 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.mov_r64_mem(R8, rip("h_tok_pos"))
     a.mov_mem_r32(mem(R8, 0), RAX)
     a.mov_mem_r32(mem(R8, 4), RDX)
+    a.mov_r64_mem(RAX, rip("d_kv_cache"));   a.mov_mem_r64(mem(R8, 8), RAX)
+    a.mov_r64_mem(RAX, rip("d_ssm_state"));  a.mov_mem_r64(mem(R8, 16), RAX)
+    a.mov_r64_mem(RAX, rip("d_conv_state")); a.mov_mem_r64(mem(R8, 24), RAX)
 
     a.mov_r64_mem(RDI, rip("d_tok_pos"))
     a.mov_r64_mem(RSI, rip("h_tok_pos"))
-    a.mov_r32_imm32(RDX, 8)
+    a.mov_r32_imm32(RDX, 32)
     a.call("fn_gpu_htod_async")
 
     a.mov_r64_mem(RDI, rip("cu_graph_prefix"))
@@ -2150,10 +2159,13 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.mov_r64_mem(R8, rip("h_tok_pos"))
     a.mov_mem_r32(mem(R8, 0), RAX)
     a.mov_mem_r32(mem(R8, 4), RDX)
+    a.mov_r64_mem(RAX, rip("d_kv_cache"));   a.mov_mem_r64(mem(R8, 8), RAX)
+    a.mov_r64_mem(RAX, rip("d_ssm_state"));  a.mov_mem_r64(mem(R8, 16), RAX)
+    a.mov_r64_mem(RAX, rip("d_conv_state")); a.mov_mem_r64(mem(R8, 24), RAX)
 
     a.mov_r64_mem(RDI, rip("d_tok_pos"))
     a.mov_r64_mem(RSI, rip("h_tok_pos"))
-    a.mov_r32_imm32(RDX, 8)
+    a.mov_r32_imm32(RDX, 32)
     a.call("fn_gpu_htod_async")
 
     a.mov_r64_mem(R14, mem(RSP, 32))

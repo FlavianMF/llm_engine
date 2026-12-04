@@ -12,7 +12,6 @@ from x86_64 import (
 from cuda_emit import VRAM_HEADROOM_BYTES, VRAM_HARD_CAP_BYTES
 from gguf_emit import (
     LAYER_SLOTS, MAX_LAYERS,
-    SLOT_FFN_GATE_EXPS, SLOT_FFN_UP_EXPS, SLOT_FFN_DOWN_EXPS,
 )
 from serve_http_emit import MAX_SLOTS, SLOT_STRIDE, S_TEMP, S_TOP_P, S_SEED
 
@@ -678,6 +677,14 @@ def emit_serve_runtime(a: Assembler, ro):
 
     # Print startup banner to stderr
     a.label(".sit_print_ready")
+    # Resolve default --prefill-chunk (64 on hybrid, 16 on cpu/gpu) when unset (0)
+    a.cmp_mem64_imm(rip("cfg_prefill_chunk"), 0); a.jne(".spr_pfc_ok")
+    a.mov_r32_imm32(RAX, 16)
+    a.cmp_mem64_imm(rip("active_tier"), TIER_HYBRID); a.jne(".spr_pfc_st")
+    a.mov_r32_imm32(RAX, 64)
+    a.label(".spr_pfc_st")
+    a.mov_mem_r64(rip("cfg_prefill_chunk"), RAX)
+    a.label(".spr_pfc_ok")
     a.mov_r64_mem(R12, rip("srv_resp_buf"))
     a.mov_r64_r64(RDI, R12); a.lea(RSI, rip("str_srv_ready1")); a.call("fn_append_cstr")
     a.mov_r64_r64(RDI, RAX)
@@ -860,105 +867,78 @@ def emit_serve_runtime(a: Assembler, ro):
     a.mov_r64_mem(RAX, mem(RBP, S_TOP_P)); a.mov_mem_r64(rip("cfg_top_p"), RAX)
     a.mov_r64_mem(RAX, mem(RBP, S_SEED)); a.mov_mem_r64(rip("cfg_seed"), RAX)
 
+    # Swap KV/SSM/Conv pointers for slot_idx (packed into 32B d_tok_pos by fn_forward_token_hybrid)
+    a.lea(R8, rip("slot_kv_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_kv_cache"), RAX)
+    a.lea(R8, rip("slot_ssm_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_ssm_state"), RAX)
+    a.lea(R8, rip("slot_conv_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_conv_state"), RAX)
+
+    # All slots 0..N-1 share startup-captured CUDA Graphs via 32B d_tok_pos indirection
+    a.mov_r64_r64(RDI, R13); a.mov_r64_r64(RSI, R14); a.mov_r64_r64(RDX, R15)
+    a.call("fn_forward_token_hybrid")
+    a.mov_r64_mem(RCX, rip("cfg_seed")); a.mov_mem_r64(mem(RBP, S_SEED), RCX)
+
+    a.label(".sft_ret")
+    a.add_r64_imm(RSP, 24)
+    a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_serve_prefill_hybrid(rdi=slot_idx, rsi=tok_buf, rdx=start_pos, rcx=batch_len, r8=compute_logits) -> rax (next_tok)
+    # Dispatches hybrid batched expert-grouped prefill (clamped <= 64, batch_len == 1 -> fn_serve_forward_token).
+    # =========================================================================
+    a.label("fn_serve_prefill_hybrid")
+    a.push(RBX); a.push(RBP); a.push(R12); a.push(R13); a.push(R14); a.push(R15)
+    a.sub_r64_imm(RSP, 24)  # RSP%16==0
+
+    a.mov_r64_r64(R12, RDI)  # slot_idx
+    a.mov_r64_r64(R13, RSI)  # tok_buf
+    a.mov_r64_r64(R14, RDX)  # start_pos
+    a.mov_r64_r64(R15, RCX)  # batch_len
+    a.mov_r64_r64(RBX, R8)   # compute_logits
+
+    # Defensive hard cap: batch_len <= 64
+    a.cmp_r64_imm(R15, 64); a.jbe(".sph_cap_ok")
+    a.mov_r32_imm32(R15, 64)
+    a.label(".sph_cap_ok")
+
+    # Route batch_len == 1 remainders directly to single-token forward pass
+    a.cmp_r64_imm(R15, 1); a.ja(".sph_batch")
+    a.mov_r64_r64(RDI, R12)
+    a.mov_r32_mem(RSI, mem(R13, 0))
+    a.mov_r64_r64(RDX, R14)
+    a.mov_r64_r64(RCX, RBX)
+    a.call("fn_serve_forward_token")
+    a.jmp(".sph_ret")
+
+    a.label(".sph_batch")
+    # RBP = &srv_slots[slot_idx * SLOT_STRIDE]
+    a.imul_r64_r64_imm(RBP, R12, SLOT_STRIDE)
+    a.lea(RAX, rip("srv_slots")); a.add_r64_r64(RBP, RAX)
+
     # Swap KV/SSM/Conv pointers for slot_idx
     a.lea(R8, rip("slot_kv_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_kv_cache"), RAX)
     a.lea(R8, rip("slot_ssm_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_ssm_state"), RAX)
     a.lea(R8, rip("slot_conv_ptrs")); a.mov_r64_mem(RAX, mem(R8, 0, R12, 8)); a.mov_mem_r64(rip("d_conv_state"), RAX)
 
-    a.test_r64_r64(R12, R12); a.jnz(".sft_hyb_direct")
-    # Slot 0: fast captured CUDA Graph path!
-    a.mov_r64_r64(RDI, R13); a.mov_r64_r64(RSI, R14); a.mov_r64_r64(RDX, R15)
-    a.call("fn_forward_token_hybrid")
-    a.jmp(".sft_hyb_sv")
+    # On final prompt chunk (compute_logits == 1), sync sampling globals from slot
+    a.test_r64_r64(RBX, RBX); a.jz(".sph_call")
+    a.mov_mem64_imm32(rip("cfg_greedy"), 0)
+    a.mov_r64_mem(RAX, mem(RBP, S_TEMP)); a.mov_mem_r64(rip("cfg_temp"), RAX)
+    a.mov_r64_mem(RAX, mem(RBP, S_TOP_P)); a.mov_mem_r64(rip("cfg_top_p"), RAX)
+    a.mov_r64_mem(RAX, mem(RBP, S_SEED)); a.mov_mem_r64(rip("cfg_seed"), RAX)
 
-    # Slots 1..N-1: direct kernel launch path (uses swapped d_kv_cache / d_ssm_state / d_conv_state)
-    a.label(".sft_hyb_direct")
-    a.mov_r64_mem(R8, rip("h_tok_pos"))
-    a.mov_mem_r32(mem(R8, 0), R13); a.mov_mem_r32(mem(R8, 4), R14)
-    a.mov_r64_mem(RDI, rip("d_tok_pos")); a.mov_r64_r64(RSI, R8); a.mov_r32_imm32(RDX, 8)
-    a.call("fn_gpu_htod_async")
+    a.label(".sph_call")
+    a.mov_r64_r64(RDI, R13)
+    a.mov_r64_r64(RSI, R14)
+    a.mov_r64_r64(RDX, R15)
+    a.mov_r64_r64(RCX, RBX)
+    a.call("fn_prefill_batch_hybrid")
 
-    # Direct token embedding launch (do NOT launch cu_graph_prefix, which bakes slot 0 KV/SSM/Conv)
-    a.lea(R10, rip("k_args"))
-    a.mov_r64_mem(RAX, rip("d_token_embd")); a.mov_mem_r64(mem(R10, 0), RAX)
-    a.mov_r64_mem(RAX, rip("d_x"));          a.mov_mem_r64(mem(R10, 8), RAX)
-    a.mov_r64_mem(RAX, rip("d_tok_pos"));    a.mov_mem_r64(mem(R10, 16), RAX)
-    a.mov_r64_mem(RAX, rip("m_d_model"));    a.mov_mem_r64(mem(R10, 24), RAX)
-    a.lea(RSI, mem(RAX, 255))
-    a.shr_r64_imm(RSI, 8)
-    a.mov_r64_mem(RDI, rip("kf_embed_q8_0"))
-    a.mov_r32_imm32(RDX, 1)
-    a.mov_r32_imm32(RCX, 256)
-    a.xor_r32_r32(R8, R8)
-    a.lea(R9, rip("k_ptrs"))
-    a.call("fn_gpu_launch")
-
-    a.xor_r32_r32(RBX, RBX)  # L = 0
-    a.label(".sft_hd_l")
-    a.cmp_r64_mem(RBX, rip("m_n_layers")); a.jae(".sft_hd_tail")
-    a.lea(R8, rip("layer_exp_on_gpu"))
-    a.cmp_mem8_imm(mem(R8, 0, RBX, 1), 0); a.je(".sft_hd_cpu")
-    a.mov_r64_r64(RDI, RBX); a.xor_r32_r32(RSI, RSI)  # emit_dtoh = 0
-    a.call("fn_h_rec_pre_moe")
-    a.mov_r64_r64(RDI, RBX); a.call("fn_h_rec_gpu_moe_and_combine")
-    a.jmp(".sft_hd_next")
-    a.label(".sft_hd_cpu")
-    a.mov_r64_r64(RDI, RBX); a.mov_r32_imm32(RSI, 1)  # emit_dtoh = 1 (copies h_xb, h_topk_ids, h_topk_w)
-    a.call("fn_h_rec_pre_moe")
-    a.call("fn_gpu_stream_sync")
-    # Launch GPU shared expert in parallel with CPU routed experts
-    a.lea(R8, rip("cu_graph_shexp"))
-    a.mov_r64_mem(RDI, mem(R8, 0, RBX, 8)); a.call("fn_gpu_graph_launch")
-    # Populate CPU MoE descriptors for layer RBX
-    a.imul_r64_r64_imm(RAX, RBX, LAYER_SLOTS)
-    a.lea(R9, rip("wt_layers")); a.add_r64_r64(R9, RAX)
-    a.shl_r64_imm(RAX, 3)
-    a.lea(R8, rip("w_layers")); a.add_r64_r64(R8, RAX)
-    a.mov_r64_mem(RAX, mem(R8, SLOT_FFN_GATE_EXPS * 8)); a.mov_mem_r64(rip("mc_w_gate"), RAX)
-    a.mov_r64_mem(RAX, mem(R8, SLOT_FFN_UP_EXPS * 8));   a.mov_mem_r64(rip("mc_w_up"), RAX)
-    a.mov_r64_mem(RAX, mem(R8, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(rip("mc_w_down"), RAX)
-    a.movzx_r64_mem8(RAX, mem(R9, SLOT_FFN_DOWN_EXPS));  a.mov_mem_r64(rip("mc_down_ttype"), RAX)
-    a.mov_r64_mem(RAX, rip("m_d_model")); a.shr_r64_imm(RAX, 8)
-    a.imul_r64_r64_imm(RAX, RAX, 110); a.mov_mem_r64(rip("mc_gate_row_bytes"), RAX)
-    a.mov_r64_mem(RCX, rip("m_d_ff_exp")); a.imul_r64_r64(RAX, RCX)
-    a.mov_mem_r64(rip("mc_gate_exp_bytes"), RAX)
-    a.mov_r64_mem(RAX, rip("m_d_ff_exp")); a.shr_r64_imm(RAX, 8)
-    a.cmp_mem64_imm(rip("mc_down_ttype"), 14); a.je(".sft_hd_q6")
-    a.imul_r64_r64_imm(RAX, RAX, 136); a.jmp(".sft_hd_dsz")
-    a.label(".sft_hd_q6")
-    a.imul_r64_r64_imm(RAX, RAX, 210)
-    a.label(".sft_hd_dsz")
-    a.mov_mem_r64(rip("mc_down_row_bytes"), RAX)
-    a.mov_r64_mem(RCX, rip("m_d_model")); a.imul_r64_r64(RAX, RCX)
-    a.mov_mem_r64(rip("mc_down_exp_bytes"), RAX)
-    a.mov_r64_mem(RDI, rip("h_xb")); a.mov_r64_mem(RSI, rip("mc_xb_q15"))
-    a.mov_r64_mem(RDX, rip("mc_xb_scales")); a.mov_r64_mem(RCX, rip("m_d_model"))
-    a.call("fn_mc_quantize_q15")
-    a.mov_r64_mem(RDI, rip("m_n_experts_used")); a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
-    a.imul_r64_r64(RDI, RCX); a.call("fn_dispatch_moe_gate_up")
-    a.mov_r64_mem(RDI, rip("h_exp_hidden")); a.mov_r64_mem(RSI, rip("mc_hidden_q15"))
-    a.mov_r64_mem(RDX, rip("mc_hidden_scales"))
-    a.mov_r64_mem(RCX, rip("m_n_experts_used")); a.mov_r64_mem(RAX, rip("m_d_ff_exp"))
-    a.imul_r64_r64(RCX, RAX); a.call("fn_mc_quantize_q15")
-    a.mov_r64_mem(RDI, rip("m_d_model")); a.call("fn_dispatch_moe_down")
-    a.mov_r64_r64(RDI, RBX); a.call("fn_h_rec_post_moe")
-    a.label(".sft_hd_next")
-    a.inc_r64(RBX); a.jmp(".sft_hd_l")
-
-    a.label(".sft_hd_tail")
-    a.test_r64_r64(R15, R15); a.jz(".sft_hd_zero")
-    a.call("fn_h_rec_tail_logits")
-    a.call("fn_gpu_stream_sync")
-    a.call("fn_hybrid_pick_token")
-    a.jmp(".sft_hyb_sv")
-    a.label(".sft_hd_zero")
-    a.call("fn_gpu_stream_sync")
-    a.xor_r32_r32(RAX, RAX)
-
-    a.label(".sft_hyb_sv")
+    # Write back mutated RNG seed on final prompt chunk (preserve RAX = next_tok)
+    a.test_r64_r64(RBX, RBX); a.jz(".sph_ret")
     a.mov_r64_mem(RCX, rip("cfg_seed")); a.mov_mem_r64(mem(RBP, S_SEED), RCX)
 
-    a.label(".sft_ret")
+    a.label(".sph_ret")
     a.add_r64_imm(RSP, 24)
     a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX)
     a.ret()

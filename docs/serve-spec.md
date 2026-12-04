@@ -20,7 +20,7 @@ Status: **Locked** (Wayfinder Map: [serve-map.md](wayfinder/serve-map.md))
 | `--tier` | `auto` | `auto\|cpu\|gpu\|hybrid` |
 | `--slots` | `auto` | Concurrent slots (`auto` maximizes within VRAM up to `MAX_SLOTS = 16`) |
 | `--ctx-size` | `4096` | Per-slot context length (`kv_len`) |
-| `--prefill-chunk` | `16` | Prompt tokens per prefilling slot per round-robin cycle |
+| `--prefill-chunk` | `16` (`64` on `hybrid`) | Prompt tokens per prefilling slot per round-robin cycle (`<= 64` cap on `hybrid`) |
 | `-t` / `--threads` | auto | CPU worker thread count (for `cpu` / `hybrid`) |
 
 ### Tier Selection (`--tier auto`)
@@ -85,3 +85,34 @@ Status: **Locked** (Wayfinder Map: [serve-map.md](wayfinder/serve-map.md))
 - Native TLS/HTTPS inside the ELF64 binary.
 - Anthropic `/v1/messages`, embeddings, or multimodal/vision endpoints.
 - Multi-GPU, tensor-parallel, or cross-request prefix KV/GDN caching.
+- Cross-slot batched decode (`B > 1` decode across active slots) and internal `fn_prefill_batch_hybrid` GPU sync-pipeline rewrites.
+
+## 9. Hybrid Multi-Slot Optimization Addendum
+
+Status: **Locked** (Wayfinder Map: [hybrid-multislot-map.md](wayfinder/hybrid-multislot-map.md))
+
+### 9.1 Shared CUDA Graphs via Device-Pointer Indirection
+
+- **32-byte `d_tok_pos` / `h_tok_pos` slot context**: Widen the existing 256-byte `d_tok_pos` device buffer and `h_tok_pos` pinned staging struct from `8 B` to `32 B`:
+  - `+0: u32 tok_id`, `+4: u32 pos`, `+8: u64 d_kv_cache`, `+16: u64 d_ssm_state`, `+24: u64 d_conv_state`.
+  - Update the 3 existing `cuMemcpyHtoDAsync_v2` host pack sites in `src/hybrid_runtime_emit.py` (`fn_forward_token_hybrid` and `fn_prefill_batch_hybrid`) from `8 B` to `32 B`.
+- **PTX indirection (4 kernels only)**: Update `gdn_conv1d_silu`, `gdn_recurrence`, `split_qg_qknorm_rope_kv`, and `gqa_attention_fp16_hd256_gated` in `src/ptx_moe_kernels.py` and their 4 call sites in `fn_h_rec_pre_moe` (`src/hybrid_runtime_emit.py`) to pass layer byte offsets and add the base pointer loaded from `d_tok_pos`.
+- **Zero extra graph VRAM**: Keep the single startup-captured `64`-graph set (`0 B` VRAM/slot, `0` new `CUDA_SYMS`, `0 ms` capture stall). Delete `.sft_hyb_direct` in `src/serve_runtime_emit.py` and route all slots `0..N-1` through `fn_forward_token_hybrid` and `fn_prefill_batch_hybrid`. Keep `hybrid_vram_reserve = 150 MiB * (cfg_slots - 1)` and existing `live_free - 512 MiB` / `<= 7639 MiB` checks unchanged.
+
+### 9.2 Hybrid Batched Prefill Dispatch & Immediate First-Token Emit
+
+- **Hybrid chunk sizing**: Default `--prefill-chunk` to `64` when `active_tier == TIER_HYBRID` (keep `16` on `cpu`/`gpu`). Always clamp each hybrid batched prefill call to `batch_len = min(remaining, cfg_prefill_chunk, 64)`.
+- **`fn_serve_prefill_hybrid` wrapper contract (`src/serve_runtime_emit.py`)**:
+  - Route `batch_len == 1` remainders directly to `fn_serve_forward_token`.
+  - Swap `d_kv_cache`, `d_ssm_state`, and `d_conv_state` for `slot_idx` before calling `fn_prefill_batch_hybrid(tok_buf, start_pos, batch_len, compute_logits)`.
+  - When `compute_logits == 1` (final prompt chunk), sync `cfg_greedy = 0`, `cfg_temp = slot[S_TEMP]`, `cfg_top_p = slot[S_TOP_P]`, and `cfg_seed = slot[S_SEED]` before the call, and write back `slot[S_SEED] = cfg_seed` after return.
+  - Leave `fn_prefill_batch_hybrid`'s layer-39 partial-chunk loop untouched.
+- **Immediate first-token emission (`src/emit_serve.py`)**: Upon `SLOT_PREFILL -> SLOT_DECODE`, emit `S_NEXT_TOK` immediately (subject to stop-token and `max_tokens` checks) before advancing to the next round-robin slot, removing the deferred-emit TTFT penalty.
+
+### 9.3 Hybrid Multi-Slot Verification Contract (`bench/serve_harness.py`)
+
+Add/enforce these checks on `Qwen3.6-35B-A3B-UD-IQ4_XS` (`c=4`, Lenovo LOQ):
+1. **Hybrid `c=4` TTFT**: Average TTFT `<= 4800 ms` (down from `9124 ms` baseline).
+2. **Aggregate decode parity**: Slots `1..N-1` match slot `0` decode throughput (zero direct-launch penalty; aggregate `c=4` decode tracks single-slot CUDA Graph rate).
+3. **Greedy-Decode Parity**: Exact token sequence match across all slots `0..N-1` under `temperature = 0.0` against the single-slot **Benchmark Baseline** (`llama.cpp`).
+4. **VRAM ceiling**: `peak_vram <= 7639 MiB` with `0 B` additional graph VRAM per slot.

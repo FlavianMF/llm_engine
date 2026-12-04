@@ -193,6 +193,8 @@ def http_sse_bench_req(port: int, path: str, payload: dict, timeout=180.0):
     status = resp.status
     content_chunks = 0
     completion_tokens = 0
+    text_parts = []
+    chunk_times = []
     saw_done = False
     while True:
         line = resp.readline()
@@ -209,8 +211,11 @@ def http_sse_bench_req(port: int, path: str, payload: dict, timeout=180.0):
                 if choices:
                     delta = choices[0].get("delta") or {}
                     if delta.get("content"):
+                        now = time.perf_counter()
                         if t_first_tok is None:
-                            t_first_tok = time.perf_counter()
+                            t_first_tok = now
+                        chunk_times.append(now)
+                        text_parts.append(delta["content"])
                         content_chunks += 1
                 usage = obj.get("usage")
                 if usage and usage.get("completion_tokens"):
@@ -229,6 +234,8 @@ def http_sse_bench_req(port: int, path: str, payload: dict, timeout=180.0):
         "t_first_tok": t_first_tok,
         "t_end": t_end,
         "completion_tokens": completion_tokens,
+        "text": "".join(text_parts),
+        "chunk_times": chunk_times,
     }
 
 
@@ -265,9 +272,10 @@ def run_suite(args):
         "--tier", args.tier,
         "--slots", str(args.slots),
         "--ctx-size", str(args.ctx_size),
-        "--prefill-chunk", str(args.prefill_chunk),
         "--threads", str(args.threads),
     ]
+    if args.prefill_chunk is not None:
+        cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
     print(f"Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     poller = VramPoller(proc.pid)
@@ -544,9 +552,10 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
         "--tier", tier,
         "--slots", str(req_slots),
         "--ctx-size", str(args.ctx_size),
-        "--prefill-chunk", str(args.prefill_chunk),
         "--threads", str(args.threads),
     ]
+    if args.prefill_chunk is not None:
+        cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
     print(f"\n[bench:{tier}] Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     poller = VramPoller(proc.pid, interval_s=0.10)
@@ -590,11 +599,31 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
         with concurrent.futures.ThreadPoolExecutor(max_workers=req_slots) as ex:
             list(ex.map(warmup_one, range(req_slots)))
 
+        # Section 9.3: Exact Greedy-Decode Parity across all slots 0..N-1 concurrently
+        if tier == "hybrid" and req_slots > 1:
+            def parity_req(_idx: int):
+                return http_sse_bench_req(args.port, "/v1/chat/completions", {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "What is the capital of France? Reply in one short sentence."}],
+                    "max_tokens": 32,
+                    "temperature": 0.0,
+                    "stream": True,
+                })
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=req_slots) as ex:
+                p_res = list(ex.map(parity_req, range(req_slots)))
+            p_texts = [r["text"].strip() for r in p_res]
+            assert len(set(p_texts)) == 1 and p_texts[0] == "The capital of France is Paris.", (
+                f"Hybrid multi-slot greedy parity mismatch across {req_slots} slots: {p_texts!r}"
+            )
+            print(f"  [bench:{tier}] PASS: exact Greedy-Decode Parity across all {req_slots} slots ({p_texts[0]!r})")
+
         bench_prompt = (
             "Explain how Linux virtual memory, multi-level page tables, "
             "and TLB caching work in modern x86-64 processors."
         )
 
+        c1_decode_tps = None
         for conc in concurrencies:
             poller.reset_window()
 
@@ -614,9 +643,10 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
             poller.sample_now()
 
             avg_ttft_ms = sum(r["ttft_ms"] for r in results) / len(results)
-            total_decode_toks = sum(max(r["completion_tokens"] - 1, 1) for r in results)
-            decode_wall_s = max(r["t_end"] for r in results) - min(r["t_first_tok"] for r in results)
-            agg_decode_tps = (total_decode_toks / decode_wall_s) if decode_wall_s > 0 else 0.0
+            t_dec_start = max(r["t_first_tok"] for r in results)
+            steady_toks = sum(1 for r in results for t in r["chunk_times"] if t > t_dec_start)
+            steady_wall_s = max(r["t_end"] for r in results) - t_dec_start
+            agg_decode_tps = (steady_toks / steady_wall_s) if steady_wall_s > 0 else 0.0
             total_comp_toks = sum(r["completion_tokens"] for r in results)
 
             if tier == "cpu":
@@ -649,6 +679,18 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
                 f"agg_decode={row['agg_decode_tps']:.2f} tok/s ({total_comp_toks} toks), "
                 f"peak_vram={row['peak_vram_mib']} MiB"
             )
+            if tier == "hybrid":
+                if conc == 1:
+                    c1_decode_tps = agg_decode_tps
+                elif conc >= 4:
+                    assert avg_ttft_ms <= 4800.0, (
+                        f"Section 9.3 hybrid c={conc} TTFT {avg_ttft_ms:.2f} ms > 4800 ms"
+                    )
+                    if c1_decode_tps is not None:
+                        assert agg_decode_tps >= 0.90 * c1_decode_tps, (
+                            f"Section 9.3 hybrid c={conc} agg_decode {agg_decode_tps:.2f} tok/s "
+                            f"< 90% of c=1 ({c1_decode_tps:.2f} tok/s)"
+                        )
     finally:
         poller.stop()
         proc.terminate()
@@ -698,7 +740,7 @@ def main():
     p.add_argument("--tier", default=None, choices=["auto", "cpu", "gpu", "hybrid"])
     p.add_argument("--slots", default="2")
     p.add_argument("--ctx-size", type=int, default=4096)
-    p.add_argument("--prefill-chunk", type=int, default=16)
+    p.add_argument("--prefill-chunk", type=int, default=None)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--port", type=int, default=18081)
     p.add_argument("--bench", action="store_true", help="Run multi-slot latency/throughput/VRAM benchmark")

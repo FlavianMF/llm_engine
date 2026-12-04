@@ -41,7 +41,7 @@ PTX_QWEN35_MOE = """
     .reg .f32 %v, %gv, %ss, %sh, %eps, %fhdim, %inv, %wv, %c, %s, %x0, %x1, %o0, %o1;
     .reg .b16 %hv;
     .reg .u64 %qfull, %kin, %vin, %qout, %gout, %qw, %kw, %kc, %vc, %cos, %sin, %tp;
-    .reg .u64 %pstr, %hstr, %off, %ptr, %sbase, %sptr, %rbase;
+    .reg .u64 %pstr, %hstr, %off, %ptr, %sbase, %sptr, %rbase, %kvb;
 
     ld.param.u64 %qfull, [p_qfull];
     ld.param.u64 %kin, [p_kin];
@@ -63,6 +63,9 @@ PTX_QWEN35_MOE = """
     ld.param.u32 %eps_u, [p_eps];
     mov.b32 %eps, %eps_u;
     ld.global.u32 %pos, [%tp + 4];
+    ld.global.u64 %kvb, [%tp + 8];
+    add.u64 %kc, %kc, %kvb;
+    add.u64 %vc, %vc, %kvb;
 
     mov.u32 %r_tid, %tid.x;
     mov.u32 %h, %ctaid.x;
@@ -235,7 +238,7 @@ SQG_STORE_K:
     .reg .u32 %r_tid, %qh, %kh, %gqa, %pos, %t, %warp, %lane, %sc_u;
     .reg .f32 %qv, %gv, %kv, %vv, %sc, %dot, %sh, %m_old, %m_new, %l_sum, %alpha, %wt, %acc, %neg, %sig;
     .reg .b16 %hk, %hv;
-    .reg .u64 %q, %gate, %kc, %vc, %out, %tp, %pstr, %hstr, %off, %ptr, %kbase, %vbase, %sbase, %sptr;
+    .reg .u64 %q, %gate, %kc, %vc, %out, %tp, %pstr, %hstr, %off, %ptr, %kbase, %vbase, %sbase, %sptr, %kvb;
 
     ld.param.u64 %q, [p_q];
     ld.param.u64 %gate, [p_gate];
@@ -249,6 +252,9 @@ SQG_STORE_K:
     ld.param.u32 %sc_u, [p_scale];
     mov.b32 %sc, %sc_u;
     ld.global.u32 %pos, [%tp + 4];
+    ld.global.u64 %kvb, [%tp + 8];
+    add.u64 %kc, %kc, %kvb;
+    add.u64 %vc, %vc, %kvb;
 
     mov.u32 %r_tid, %tid.x;
     mov.u32 %qh, %ctaid.x;
@@ -365,13 +371,14 @@ ATTN256_DONE:
     .param .u64 p_q,
     .param .u64 p_k,
     .param .u64 p_v,
-    .param .u32 p_ch
+    .param .u32 p_ch,
+    .param .u64 p_tp
 )
 {
     .reg .pred %p0, %p1;
     .reg .u32 %ch, %nch, %idx;
     .reg .f32 %s0, %s1, %s2, %x, %w0, %w1, %w2, %w3, %y, %neg, %sig;
-    .reg .u64 %in, %st, %w, %q, %k, %v, %off, %cstr, %ptr;
+    .reg .u64 %in, %st, %w, %q, %k, %v, %off, %cstr, %ptr, %tp, %base;
 
     ld.param.u64 %in, [p_in];
     ld.param.u64 %st, [p_st];
@@ -380,6 +387,9 @@ ATTN256_DONE:
     ld.param.u64 %k, [p_k];
     ld.param.u64 %v, [p_v];
     ld.param.u32 %nch, [p_ch];
+    ld.param.u64 %tp, [p_tp];
+    ld.global.u64 %base, [%tp + 24];
+    add.u64 %st, %st, %base;
 
     mov.u32 %ch, %ctaid.x;
     mov.u32 %idx, %tid.x;
@@ -664,7 +674,8 @@ GDNGB_DONE:
     .param .u64 p_g,
     .param .u64 p_b,
     .param .u64 p_out,
-    .param .u32 p_sc
+    .param .u32 p_sc,
+    .param .u64 p_tp
 )
 {
     .shared .align 16 .f32 sm_q[128];
@@ -672,7 +683,7 @@ GDNGB_DONE:
     .reg .pred %p0;
     .reg .u32 %j, %hv, %hk, %i, %sc_u, %idx;
     .reg .f32 %sc, %qv, %kv, %vv, %gv, %bv, %sv, %sk, %dv, %ov;
-    .reg .u64 %s, %q, %k, %v, %g, %b, %out, %off, %ptr, %sptr, %sq_b, %sk_b;
+    .reg .u64 %s, %q, %k, %v, %g, %b, %out, %off, %ptr, %sptr, %sq_b, %sk_b, %tp, %base;
 
     ld.param.u64 %s, [p_s];
     ld.param.u64 %q, [p_q];
@@ -683,6 +694,9 @@ GDNGB_DONE:
     ld.param.u64 %out, [p_out];
     ld.param.u32 %sc_u, [p_sc];
     mov.b32 %sc, %sc_u;
+    ld.param.u64 %tp, [p_tp];
+    ld.global.u64 %base, [%tp + 16];
+    add.u64 %s, %s, %base;
 
     mov.u32 %j, %tid.x;
     mov.u32 %hv, %ctaid.x;

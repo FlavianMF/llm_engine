@@ -86,7 +86,7 @@ def emit_serve_cli_parser(a: Assembler, ro: RoData):
     a.mov_mem64_imm32(rip("cfg_tier"), TIER_AUTO)
     a.mov_mem64_imm32(rip("cfg_slots"), 0)        # 0 = auto
     a.mov_mem64_imm32(rip("cfg_ctx"), 4096)
-    a.mov_mem64_imm32(rip("cfg_prefill_chunk"), 16)
+    a.mov_mem64_imm32(rip("cfg_prefill_chunk"), 0)  # 0 = tier default (64 hybrid, 16 cpu/gpu)
     a.mov_mem64_imm32(rip("cfg_threads"), 8)
     a.mov_mem64_imm32(rip("cfg_greedy"), 0)
     a.mov_mem64_imm32(rip("cfg_temp"), 0)
@@ -161,10 +161,6 @@ def emit_serve_cli_parser(a: Assembler, ro: RoData):
     a.inc_r64(R14); a.jmp(".scli_loop")
 
     a.label(".scli_done")
-    # Ensure prefill_chunk >= 1
-    a.cmp_mem64_imm(rip("cfg_prefill_chunk"), 1); a.jae(".scli_ok")
-    a.mov_mem64_imm32(rip("cfg_prefill_chunk"), 1)
-    a.label(".scli_ok")
     a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBX)
     a.ret()
 
@@ -531,6 +527,8 @@ def emit_event_and_scheduler_loop(a: Assembler, static_lens: dict):
     a.cmp_r64_imm(RAX, SLOT_DECODE); a.je(".sml_rr_decode")
 
     # --- SLOT_PREFILL: step up to cfg_prefill_chunk tokens ---
+    a.cmp_mem64_imm(rip("active_tier"), TIER_HYBRID); a.je(".sml_pf_hyb")
+
     a.xor_r32_r32(R13, R13)  # chunk_done = 0
     a.label(".sml_pf_l")
     a.cmp_r64_mem(R13, rip("cfg_prefill_chunk")); a.jae(".sml_rr_chk_disc")
@@ -551,14 +549,46 @@ def emit_event_and_scheduler_loop(a: Assembler, static_lens: dict):
     a.mov_mem_r64(mem(RBX, S_POS), R14)
     a.inc_r64(R13)
     a.cmp_r64_r64(R14, R15); a.jb(".sml_pf_l")
+    a.jmp(".sml_pf_done")
 
-    # Prefill finished -> transition to SLOT_DECODE
+    # Hybrid batched expert-grouped prefill: clamp batch_len = min(remaining, cfg_prefill_chunk, 64)
+    a.label(".sml_pf_hyb")
+    a.mov_r64_mem(R14, mem(RBX, S_POS))
+    a.mov_r64_mem(R15, mem(RBX, S_PROMPT_LEN))
+    a.cmp_r64_r64(R14, R15); a.jae(".sml_rr_chk_disc")
+    a.mov_r64_r64(R13, R15)
+    a.sub_r64_r64(R13, R14)  # remaining
+    a.mov_r64_mem(RAX, rip("cfg_prefill_chunk"))
+    a.cmp_r64_r64(R13, RAX); a.jbe(".sml_pfh_c1")
+    a.mov_r64_r64(R13, RAX)
+    a.label(".sml_pfh_c1")
+    a.cmp_r64_imm(R13, 64); a.jbe(".sml_pfh_c2")
+    a.mov_r32_imm32(R13, 64)
+    a.label(".sml_pfh_c2")
+    a.lea(RAX, mem(R14, 0, R13, 1))
+    a.xor_r32_r32(R8, R8)
+    a.cmp_r64_r64(RAX, R15); a.jb(".sml_pfh_go")
+    a.mov_r32_imm32(R8, 1)  # final prompt chunk -> compute_logits = 1
+    a.label(".sml_pfh_go")
+    a.mov_r64_r64(RDI, R12)
+    a.mov_r64_mem(RSI, mem(RBX, S_PROMPT_PTR))
+    a.lea(RSI, mem(RSI, 0, R14, 4))
+    a.mov_r64_r64(RDX, R14)
+    a.mov_r64_r64(RCX, R13)
+    a.call("fn_serve_prefill_hybrid")
+    a.add_r64_r64(R14, R13)
+    a.mov_mem_r64(mem(RBX, S_POS), R14)
+    a.cmp_r64_r64(R14, R15); a.jb(".sml_rr_chk_disc")
+
+    # Prefill finished -> transition to SLOT_DECODE & emit S_NEXT_TOK immediately
+    a.label(".sml_pf_done")
     a.mov_mem_r64(mem(RBX, S_NEXT_TOK), RAX)
     a.mov_mem64_imm32(mem(RBX, S_STATE), SLOT_DECODE)
-    a.cmp_mem64_imm(mem(RBX, S_IS_STREAM), 0); a.je(".sml_rr_chk_disc")
-    a.cmp_mem64_imm(mem(RBX, S_IS_CHAT), 0); a.je(".sml_rr_chk_disc")
+    a.cmp_mem64_imm(mem(RBX, S_IS_STREAM), 0); a.je(".sml_dec_emit_chk")
+    a.cmp_mem64_imm(mem(RBX, S_IS_CHAT), 0); a.je(".sml_dec_emit_chk")
     a.mov_r64_r64(RDI, RBX); a.call("fn_slot_emit_sse_role")
-    a.jmp(".sml_rr_chk_disc")
+    a.cmp_mem64_imm(mem(RBX, S_STATE), SLOT_DISCONNECTED); a.je(".sml_rr_reclaim")
+    a.jmp(".sml_dec_emit_chk")
 
     # --- SLOT_DECODE: step 1 token ---
     a.label(".sml_rr_decode")
@@ -569,6 +599,17 @@ def emit_event_and_scheduler_loop(a: Assembler, static_lens: dict):
     a.cmp_mem64_imm(mem(RBX, S_STATE), SLOT_DISCONNECTED); a.je(".sml_rr_reclaim")
 
     a.label(".sml_dec_go")
+    # Forward previously emitted S_NEXT_TOK at S_POS with compute_logits=1
+    a.mov_r64_r64(RDI, R12)
+    a.mov_r64_mem(RSI, mem(RBX, S_NEXT_TOK))
+    a.mov_r64_mem(RDX, mem(RBX, S_POS))
+    a.mov_r32_imm32(RCX, 1)
+    a.call("fn_serve_forward_token")
+    a.mov_mem_r64(mem(RBX, S_NEXT_TOK), RAX)
+    a.mov_r64_mem(RAX, mem(RBX, S_POS)); a.inc_r64(RAX); a.mov_mem_r64(mem(RBX, S_POS), RAX)
+
+    # Emit S_NEXT_TOK (shared by immediate prefill->decode transition and decode loop)
+    a.label(".sml_dec_emit_chk")
     a.mov_r64_mem(R14, mem(RBX, S_GEN_CNT))
     a.cmp_r64_mem(R14, mem(RBX, S_MAX_TOKS)); a.jae(".sml_dec_fin_len")
 
@@ -589,14 +630,6 @@ def emit_event_and_scheduler_loop(a: Assembler, static_lens: dict):
     a.cmp_r64_mem(R14, mem(RBX, S_MAX_TOKS)); a.jae(".sml_dec_fin_len")
     a.mov_r64_mem(RDX, mem(RBX, S_POS))
     a.cmp_r64_mem(RDX, rip("cfg_ctx")); a.jae(".sml_dec_fin_len")
-
-    # Forward R15 at pos RDX with compute_logits=1
-    a.mov_r64_r64(RDI, R12)
-    a.mov_r64_r64(RSI, R15)
-    a.mov_r32_imm32(RCX, 1)
-    a.call("fn_serve_forward_token")
-    a.mov_mem_r64(mem(RBX, S_NEXT_TOK), RAX)
-    a.mov_r64_mem(RAX, mem(RBX, S_POS)); a.inc_r64(RAX); a.mov_mem_r64(mem(RBX, S_POS), RAX)
     a.jmp(".sml_rr_chk_disc")
 
     a.label(".sml_dec_fin_stop")
