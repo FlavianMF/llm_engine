@@ -28,86 +28,31 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    from bench.gpu_boost import (
+        BoostController,
+        BoostError,
+        GpuTelemetryMonitor,
+        add_boost_args,
+        check_post_run_boost_gate,
+        format_telemetry_line,
+    )
+except ImportError:
+    from gpu_boost import (
+        BoostController,
+        BoostError,
+        GpuTelemetryMonitor,
+        add_boost_args,
+        check_post_run_boost_gate,
+        format_telemetry_line,
+    )
+
 DEFAULT_MODEL = "models/Qwen3-0.6B-Q8_0.gguf"
 QWEN36_MOE_MODEL = (
     "/home/flv/.cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/"
     "snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
 )
 VRAM_CEILING_MIB = 7639
-
-
-def query_gpu_vram_mib():
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        return int(out.splitlines()[0].strip())
-    except Exception:
-        return None
-
-
-def query_pid_gpu_vram_mib(pid: int):
-    """Query per-process GPU memory usage via nvidia-smi compute-apps (0 if process uses no GPU)."""
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        for line in out.splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
-                return int(parts[1])
-        return 0
-    except Exception:
-        return 0
-
-
-class VramPoller:
-    def __init__(self, pid: int, interval_s: float = 0.10):
-        self.pid = pid
-        self.interval_s = interval_s
-        self.peak_total_mib = 0
-        self.peak_proc_mib = 0
-        self.peak_window_total_mib = 0
-        self.peak_window_proc_mib = 0
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._t = threading.Thread(target=self._run, daemon=True)
-
-    def sample_now(self):
-        tot = query_gpu_vram_mib()
-        pm = query_pid_gpu_vram_mib(self.pid)
-        with self._lock:
-            if tot is not None:
-                if tot > self.peak_total_mib:
-                    self.peak_total_mib = tot
-                if tot > self.peak_window_total_mib:
-                    self.peak_window_total_mib = tot
-            if pm > self.peak_proc_mib:
-                self.peak_proc_mib = pm
-            if pm > self.peak_window_proc_mib:
-                self.peak_window_proc_mib = pm
-
-    def reset_window(self):
-        with self._lock:
-            self.peak_window_total_mib = 0
-            self.peak_window_proc_mib = 0
-        self.sample_now()
-
-    def _run(self):
-        while not self._stop.is_set():
-            self.sample_now()
-            time.sleep(self.interval_s)
-
-    def start(self):
-        self._t.start()
-
-    def stop(self):
-        self._stop.set()
-        self._t.join(timeout=1.0)
 
 
 def check_binary_audit(bin_path: str):
@@ -258,7 +203,7 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout_s=60.0):
     raise TimeoutError(f"Server on port {port} did not become ready within {timeout_s}s")
 
 
-def run_suite(args):
+def run_suite(args, boost_ctrl: BoostController):
     check_binary_audit(args.engine)
 
     model_path = args.model
@@ -278,8 +223,9 @@ def run_suite(args):
         cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
     print(f"Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    poller = VramPoller(proc.pid)
-    poller.start()
+    mon = GpuTelemetryMonitor()
+    mon.start()
+    peak_proc_mib = 0
 
     ready_line = ""
     def drain_stderr():
@@ -516,24 +462,40 @@ def run_suite(args):
         print("  PASS: mid-stream client disconnect reclaimed slot for immediate reuse")
 
         # [5/5] VRAM ceiling check
-        poller.stop()
-        print(f"[5/5] VRAM ceiling check (tier={args.tier}, reported={reported_vram} MiB, proc_peak={poller.peak_proc_mib} MiB, gpu_peak={poller.peak_total_mib} MiB)...")
+        if mon.available and mon.sample_count == 0:
+            mon.sample_now()
+        peak_proc_mib = max(peak_proc_mib, mon.query_pid_vram_mib(proc.pid))
+        mon.stop()
+        telemetry_sum = mon.summary(boost_state=boost_ctrl.state, tier=args.tier)
+        gpu_peak_mib = (telemetry_sum or {}).get("peak_vram_mib") or 0
+        print(
+            f"[5/5] VRAM ceiling check (tier={args.tier}, reported={reported_vram} MiB, "
+            f"proc_peak={peak_proc_mib} MiB, gpu_peak={gpu_peak_mib} MiB)..."
+        )
         if args.tier == "cpu":
-            assert reported_vram == 0 and poller.peak_proc_mib == 0, (
-                f"CPU tier must use 0 MiB VRAM, got reported={reported_vram} proc={poller.peak_proc_mib}"
+            assert reported_vram == 0 and peak_proc_mib == 0, (
+                f"CPU tier must use 0 MiB VRAM, got reported={reported_vram} proc={peak_proc_mib}"
             )
             print("  PASS: CPU tier peak_vram = 0 MiB (lazy CUDA init verified)")
         else:
             assert reported_vram <= VRAM_CEILING_MIB, f"Reported VRAM {reported_vram} > {VRAM_CEILING_MIB}"
-            if poller.peak_total_mib > 0:
-                assert poller.peak_total_mib <= VRAM_CEILING_MIB, (
-                    f"Total GPU VRAM {poller.peak_total_mib} > {VRAM_CEILING_MIB}"
+            if gpu_peak_mib > 0:
+                assert gpu_peak_mib <= VRAM_CEILING_MIB, (
+                    f"Total GPU VRAM {gpu_peak_mib} > {VRAM_CEILING_MIB}"
                 )
             print(f"  PASS: peak_vram <= {VRAM_CEILING_MIB} MiB")
 
+        if telemetry_sum:
+            print(f"  [telemetry] {format_telemetry_line(telemetry_sum)}")
+        check_post_run_boost_gate(
+            telemetry_sum,
+            require_boost=args.require_boost,
+            tier=args.tier,
+        )
+
         print("\nALL 5 VERIFICATION CONTRACTS PASSED!")
     finally:
-        poller.stop()
+        mon.stop()
         proc.terminate()
         try:
             proc.wait(timeout=3.0)
@@ -541,7 +503,13 @@ def run_suite(args):
             proc.kill()
 
 
-def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
+def run_bench_tier(
+    args,
+    tier: str,
+    model_path: str,
+    concurrencies: list[int],
+    boost_ctrl: BoostController,
+):
     model_id = os.path.basename(model_path)
     req_slots = max(concurrencies)
     cmd = [
@@ -558,8 +526,8 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
         cmd.extend(["--prefill-chunk", str(args.prefill_chunk)])
     print(f"\n[bench:{tier}] Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    poller = VramPoller(proc.pid, interval_s=0.10)
-    poller.start()
+    mon = GpuTelemetryMonitor()
+    mon.start()
 
     ready_line = ""
 
@@ -625,7 +593,7 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
 
         c1_decode_tps = None
         for conc in concurrencies:
-            poller.reset_window()
+            mon.reset_window()
 
             def one_req(idx: int):
                 return http_sse_bench_req(args.port, "/v1/chat/completions", {
@@ -640,7 +608,9 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
             with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
                 results = list(ex.map(one_req, range(conc)))
 
-            poller.sample_now()
+            mon.sample_now()
+            proc_vram_mib = mon.query_pid_vram_mib(proc.pid)
+            win_telemetry = mon.window_summary(boost_state=boost_ctrl.state, tier=tier)
 
             avg_ttft_ms = sum(r["ttft_ms"] for r in results) / len(results)
             t_dec_start = max(r["t_first_tok"] for r in results)
@@ -650,12 +620,13 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
             total_comp_toks = sum(r["completion_tokens"] for r in results)
 
             if tier == "cpu":
-                assert reported_vram == 0 and poller.peak_proc_mib == 0, (
-                    f"CPU tier must use 0 MiB VRAM, got reported={reported_vram} proc={poller.peak_proc_mib}"
+                assert reported_vram == 0 and proc_vram_mib == 0, (
+                    f"CPU tier must use 0 MiB VRAM, got reported={reported_vram} proc={proc_vram_mib}"
                 )
                 peak_vram_mib = 0
             else:
-                peak_vram_mib = poller.peak_window_total_mib or reported_vram
+                win_peak_vram = (win_telemetry or {}).get("peak_vram_mib") or 0
+                peak_vram_mib = win_peak_vram or reported_vram
                 assert reported_vram <= VRAM_CEILING_MIB, (
                     f"Reported VRAM {reported_vram} > {VRAM_CEILING_MIB}"
                 )
@@ -672,12 +643,14 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
                 "peak_vram_mib": peak_vram_mib,
                 "reported_vram_mib": reported_vram,
                 "completion_tokens": total_comp_toks,
+                "boost": boost_ctrl.status_dict(),
+                "telemetry": win_telemetry,
             }
             rows.append(row)
             print(
                 f"  [bench:{tier}] c={conc}: TTFT={row['ttft_ms']:.2f} ms, "
                 f"agg_decode={row['agg_decode_tps']:.2f} tok/s ({total_comp_toks} toks), "
-                f"peak_vram={row['peak_vram_mib']} MiB"
+                f"peak_vram={row['peak_vram_mib']} MiB | {format_telemetry_line(win_telemetry)}"
             )
             if tier == "hybrid":
                 if conc == 1:
@@ -692,7 +665,7 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
                             f"< 90% of c=1 ({c1_decode_tps:.2f} tok/s)"
                         )
     finally:
-        poller.stop()
+        mon.stop()
         proc.terminate()
         try:
             proc.wait(timeout=3.0)
@@ -701,7 +674,7 @@ def run_bench_tier(args, tier: str, model_path: str, concurrencies: list[int]):
     return rows
 
 
-def run_bench(args):
+def run_bench(args, boost_ctrl: BoostController):
     check_binary_audit(args.engine)
     if args.bench_tiers:
         tiers = [t.strip() for t in args.bench_tiers.split(",") if t.strip()]
@@ -717,7 +690,7 @@ def run_bench(args):
             model_path = args.model
         else:
             model_path = QWEN36_MOE_MODEL if tier == "hybrid" else DEFAULT_MODEL
-        all_rows.extend(run_bench_tier(args, tier, model_path, concurrencies))
+        all_rows.extend(run_bench_tier(args, tier, model_path, concurrencies, boost_ctrl))
 
     print("\n## Multi-Slot Serving Benchmark Results\n")
     print("| Tier | Model | Concurrency | TTFT (ms) | Aggregate Decode (tok/s) | Peak VRAM (MiB) |")
@@ -729,8 +702,17 @@ def run_bench(args):
         )
 
     if args.bench_json:
-        Path(args.bench_json).write_text(json.dumps(all_rows, indent=2) + "\n", encoding="utf-8")
+        out_path = Path(args.bench_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(all_rows, indent=2) + "\n", encoding="utf-8")
         print(f"\nSaved benchmark JSON to {args.bench_json}")
+
+    for r in all_rows:
+        check_post_run_boost_gate(
+            r.get("telemetry"),
+            require_boost=args.require_boost,
+            tier=r["tier"],
+        )
 
 
 def main():
@@ -748,16 +730,33 @@ def main():
     p.add_argument("--bench-concurrency", default="1,2,4", help="Comma-separated concurrency levels (default: 1,2,4)")
     p.add_argument("--bench-max-tokens", type=int, default=64, help="Max tokens per request in --bench")
     p.add_argument("--bench-json", default=None, help="Optional JSON output path for --bench results")
+    add_boost_args(p)
     args = p.parse_args()
 
-    if args.bench:
-        run_bench(args)
-    else:
-        if args.tier is None:
-            args.tier = "gpu"
-        if args.model is None:
-            args.model = QWEN36_MOE_MODEL if args.tier == "hybrid" else DEFAULT_MODEL
-        run_suite(args)
+    try:
+        boost_ctrl = BoostController(llm_boost_dir=args.llm_boost_dir)
+    except BoostError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    with boost_ctrl:
+        try:
+            boost_status = boost_ctrl.prepare(boost=args.boost, require_boost=args.require_boost)
+            print(
+                f"[boost] state={boost_status['state']} reason={boost_status['reason']} "
+                f"we_activated={boost_status['we_activated']} companion_found={boost_status['companion_found']}"
+            )
+            if args.bench:
+                run_bench(args, boost_ctrl)
+            else:
+                if args.tier is None:
+                    args.tier = "gpu"
+                if args.model is None:
+                    args.model = QWEN36_MOE_MODEL if args.tier == "hybrid" else DEFAULT_MODEL
+                run_suite(args, boost_ctrl)
+        except BoostError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":

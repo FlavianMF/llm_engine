@@ -31,3 +31,19 @@ _Avoid_: Reference run, target score
 **Greedy-Decode Parity**:
 Exact token sequence match (or bounded logit tolerance) under greedy decoding against the **Benchmark Baseline** on the same GGUF file.
 _Avoid_: Accuracy check, output sanity
+
+**Boost Companion**:
+An optional external host-side utility that switches laptop power and thermal profiles on behalf of the Python tooling layer.
+_Avoid_: PowerShell wrapper, boost script
+
+**Boost Session**:
+A managed execution window in which the tooling activated boost itself and owns restoring the host state on exit.
+_Avoid_: Boost lock, active mode
+
+**Hardware Profile**:
+A validated machine-specific preset in the **Boost Companion** that pairs a hardware model identifier with safe thermal and power targets.
+_Avoid_: Config file, device hack
+
+**GPU Telemetry**:
+Live power, clock, temperature, memory, P-state, and throttle measurements sampled from the GPU during a run.
+_Avoid_: Stats, GPU logs

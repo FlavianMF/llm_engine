@@ -93,3 +93,22 @@ python3 bench/serve_harness.py --tier hybrid --slots 2 --threads 10
 python3 bench/serve_harness.py --bench --threads 10
 ```
 
+## Optional Boost Companion & GPU Telemetry (`bench/`)
+
+Both benchmark harnesses and `bench/run_engine.py` integrate with the optional sibling `../llm-boost` **Boost Companion** (overridable via `--llm-boost-dir` or `LLM_BOOST_HOME`) and stream live `nvidia-smi` **GPU Telemetry**. Default runs perform a zero-UAC preflight check; UAC runs only when you pass `--boost`.
+
+```bash
+# Zero-UAC preflight + structured JSON report (boost + telemetry)
+python3 bench/prototype_harness.py --mode engine --engine build/engine_gpu --tier gpu --json /tmp/proto.json
+python3 bench/serve_harness.py --bench --bench-tiers gpu --bench-concurrency 1 --bench-json /tmp/serve.json
+
+# Activate Boost Session (restores automatically on exit/SIGINT/SIGTERM) + strict gating
+python3 bench/prototype_harness.py --boost --require-boost --mode engine --engine build/engine_hybrid --tier hybrid --model-profile qwen36-moe --threads 10 --ctx 4096
+python3 bench/serve_harness.py --boost --require-boost --llm-boost-dir ../llm-boost --bench --threads 10
+
+# Thin launcher (aliases: serve, hybrid, gpu, cpu, or explicit path; status on stderr only)
+python3 bench/run_engine.py --boost --require-boost serve models/Qwen3-0.6B-Q8_0.gguf --tier gpu --slots 2
+python3 bench/run_engine.py --boost hybrid -- -m models/Qwen3-0.6B-Q8_0.gguf --chat
+```
+
+
