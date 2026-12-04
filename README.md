@@ -9,6 +9,15 @@ Zero-toolchain raw x86-64 + PTX ISA 9.0 LLM inference engine emitted directly as
 - **Hard VRAM Guard**: Enforces `peak_vram <= 7639 MiB` (`<= free_vram - 512 MiB` via `cuMemGetInfo_v2`, zero silent PCIe sysmem fallback) on an 8151 MiB RTX 5050 Laptop GPU.
 - **Exact Greedy-Decode Parity**: Bit-identical greedy output against `llama-cli` on golden prompts across all tiers.
 
+## Prerequisites
+
+- Linux x86-64 (WSL2 works) with Python 3 (stdlib only), `readelf`, and AVX2 + AVX-VNNI CPU support.
+- `gpu` and `hybrid` tiers: NVIDIA GPU with driver `libcuda.so.1` (8 GB VRAM for `hybrid`).
+- `Qwen3-0.6B-Q8_0.gguf` in `models/` (`huggingface.co/Qwen/Qwen3-0.6B-GGUF`, gitignored).
+- `hybrid` tier: `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` from `unsloth/Qwen3.6-35B-A3B-GGUF`, resolved under `$HF_HOME` (default `~/.cache/huggingface`).
+- Parity checks and baselines: `llama-cli` and `llama-bench` from `llama.cpp` on `PATH`.
+- Optional: sibling `../llm-boost` (or `LLM_BOOST_HOME`) for the Boost Companion.
+
 ## Build
 
 ```bash
@@ -112,3 +121,7 @@ python3 bench/serve_harness.py --boost --require-boost --llm-boost-dir ../llm-bo
 python3 bench/run_engine.py --boost --require-boost serve models/Qwen3-0.6B-Q8_0.gguf --tier gpu --slots 2
 python3 bench/run_engine.py --boost hybrid -- -m models/Qwen3-0.6B-Q8_0.gguf --chat
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
