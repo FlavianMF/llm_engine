@@ -123,6 +123,12 @@ def build_stage2(out_bin="build/engine_gpu", out_hex="build/engine_gpu.hex"):
     st.alloc("cfg_threads", 8)
     st.alloc("cfg_ctx", 8)
     st.alloc("cfg_greedy", 8)
+    st.alloc("cfg_temp", 8)
+    st.alloc("cfg_top_p", 8)
+    st.alloc("cfg_seed", 8)
+    st.alloc("cfg_chat", 8)
+    st.alloc("chat_line_buf", 8)
+    st.alloc("chat_pos", 8)
 
     st.alloc("st_prompt_tokens", 8)
     st.alloc("st_gen_tokens", 8)
@@ -266,7 +272,7 @@ def build_stage2(out_bin="build/engine_gpu", out_hex="build/engine_gpu.hex"):
     # Helper functions
     emit_syscalls_and_utils(a, ro)
     emit_gpu_metrics(a, ro)
-    emit_cli_parser(a, ro)
+    emit_cli_parser(a, ro, extra_flags=True)
     emit_gguf_and_decode(a, ro)
     emit_bpe_encoder(a, ro)
     emit_cuda_helpers(a, ro)
@@ -309,6 +315,12 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     st.alloc("cfg_threads", 8)
     st.alloc("cfg_ctx", 8)
     st.alloc("cfg_greedy", 8)
+    st.alloc("cfg_temp", 8)
+    st.alloc("cfg_top_p", 8)
+    st.alloc("cfg_seed", 8)
+    st.alloc("cfg_chat", 8)
+    st.alloc("chat_line_buf", 8)
+    st.alloc("chat_pos", 8)
 
     st.alloc("st_prompt_tokens", 8)
     st.alloc("st_gen_tokens", 8)
@@ -357,12 +369,16 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     # Spawn Stage 1 persistent AVX2 CPU worker pool for DDR5 cold experts
     a.call("fn_pool_init")
 
-    # Allocate prompt token buffer (64 KiB = up to 16384 u32 tokens)
+    # Allocate prompt token buffer (64 KiB = up to 16384 u32 tokens) & chat line buffer (16 KiB)
     a.mov_r32_imm32(RDI, 65536)
     a.call("fn_mmap_anon")
     a.mov_mem_r64(rip("prompt_tok_buf"), RAX)
+    a.mov_r32_imm32(RDI, 16384)
+    a.call("fn_mmap_anon")
+    a.mov_mem_r64(rip("chat_line_buf"), RAX)
+    a.mov_mem64_imm32(rip("chat_pos"), 0)
 
-    # Parse --tokens if provided; otherwise initialize BPE and encode -p
+    # Parse --tokens if provided; otherwise initialize BPE (and enter --chat loop if requested)
     a.mov_r64_mem(RDI, rip("cfg_tokens_str"))
     a.test_r64_r64(RDI, RDI)
     a.jz(".h_use_bpe")
@@ -371,13 +387,78 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.jmp(".h_prompt_ready")
 
     a.label(".h_use_bpe")
+    a.call("fn_bpe_init")
+
+    a.label(".h_chat_turn")
     a.mov_r64_mem(RDI, rip("cfg_prompt"))
     a.test_r64_r64(RDI, RDI)
-    a.jz(".h_fail_exit")
-    a.call("fn_bpe_init")
-    a.mov_r64_mem(RDI, rip("cfg_prompt"))
+    a.jnz(".h_encode_turn")
+
+    a.cmp_mem64_imm(rip("cfg_chat"), 0)
+    a.je(".h_fail_exit")
+
+    # Print "\n> " and read line from stdin (fd=0)
+    ro.add_cstr("str_chat_prompt", "\n> ")
+    ro.add_cstr("str_chat_exit", "/exit")
+    ro.add_cstr("str_chat_quit", "/quit")
+    a.mov_r32_imm32(RDI, 1)
+    a.lea(RSI, rip("str_chat_prompt"))
+    a.mov_r32_imm32(RDX, 3)
+    a.call("sys_write")
+
+    a.mov_r64_mem(R12, rip("chat_line_buf"))
+    a.xor_r32_r32(R13, R13)  # len = 0
+    a.label(".h_read_ch")
+    a.cmp_r64_imm(R13, 16380)
+    a.jae(".h_read_eol")
+    a.xor_r32_r32(RDI, RDI)
+    a.lea(RSI, mem(R12, 0, R13, 1))
+    a.mov_r32_imm32(RDX, 1)
+    a.call("sys_read")
+    a.cmp_r64_imm(RAX, 0)
+    a.jle(".h_read_eof")
+    a.movzx_r64_mem8(RAX, mem(R12, 0, R13, 1))
+    a.cmp_r32_imm(RAX, ord("\n"))
+    a.je(".h_read_eol")
+    a.cmp_r32_imm(RAX, ord("\r"))
+    a.je(".h_read_ch")
+    a.inc_r64(R13)
+    a.jmp(".h_read_ch")
+
+    a.label(".h_read_eof")
+    a.test_r64_r64(R13, R13)
+    a.jz(".h_chat_exit")
+
+    a.label(".h_read_eol")
+    a.mov_mem8_imm8(mem(R12, 0, R13, 1), 0)
+    a.test_r64_r64(R13, R13)
+    a.jz(".h_chat_turn")
+
+    a.mov_r64_r64(RDI, R12)
+    a.lea(RSI, rip("str_chat_exit"))
+    a.call("fn_streq")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".h_chat_exit")
+    a.mov_r64_r64(RDI, R12)
+    a.lea(RSI, rip("str_chat_quit"))
+    a.call("fn_streq")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".h_chat_exit")
+    a.mov_r64_r64(RDI, R12)
+
+    a.label(".h_encode_turn")
+    a.mov_mem64_imm32(rip("cfg_prompt"), 0)  # consume -p on turn 0 only
     a.mov_r64_mem(RSI, rip("prompt_tok_buf"))
+    a.cmp_mem64_imm(rip("chat_pos"), 0)
+    a.je(".h_enc_go")
+    # Turn > 0: prepend '\n' token (198) after previous <|im_end|>
+    a.mov_mem32_imm32(mem(RSI, 0), 198)
+    a.add_r64_imm(RSI, 4)
+    a.label(".h_enc_go")
     a.call("fn_encode_prompt")
+    a.cmp_mem64_imm(rip("chat_pos"), 0)
+    a.je(".h_prompt_ready")
+    a.inc_r64(RAX)
 
     a.label(".h_prompt_ready")
     a.mov_mem_r64(rip("prompt_tok_cnt"), RAX)
@@ -387,10 +468,11 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.call("fn_now_ns")
     a.mov_r64_r64(R15, RAX)
     a.mov_r64_mem(R12, rip("prompt_tok_cnt"))
-    a.xor_r32_r32(R13, R13)  # pos = 0
+    a.mov_r64_mem(R13, rip("chat_pos"))
+    a.lea(R12, mem(R12, 0, R13, 1))  # end_pos = chat_pos + prompt_tok_cnt
     a.xor_r32_r32(R14, R14)  # next_tok = 0
 
-    a.cmp_r64_imm(R12, 1)
+    a.cmp_mem64_imm(rip("prompt_tok_cnt"), 1)
     a.ja(".h_pp_batch_loop")
 
     # Single-token prompt fast path
@@ -398,7 +480,7 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.cmp_r64_r64(R13, R12)
     a.jae(".h_pp_done")
     a.mov_r64_mem(RAX, rip("prompt_tok_buf"))
-    a.mov_r32_mem(RDI, mem(RAX, 0, R13, 4))
+    a.mov_r32_mem(RDI, mem(RAX, 0))
     a.mov_r64_r64(RSI, R13)
     a.mov_r32_imm32(RDX, 1)
     a.call("fn_forward_token_hybrid")
@@ -411,7 +493,7 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.cmp_r64_r64(R13, R12)
     a.jae(".h_pp_done")
     a.mov_r64_r64(RDX, R12)
-    a.sub_r64_r64(RDX, R13)  # rem = n_prompt - pos
+    a.sub_r64_r64(RDX, R13)  # rem = end_pos - pos
     a.cmp_r64_imm(RDX, 64)
     a.jbe(".h_pp_chunk_ok")
     a.mov_r32_imm32(RDX, 64)
@@ -422,11 +504,14 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.jb(".h_pp_chunk_go")
     a.mov_r32_imm32(RCX, 1)          # last chunk -> compute_logits = 1
     a.label(".h_pp_chunk_go")
-    a.mov_r64_mem(RDI, rip("prompt_tok_buf"))
-    a.lea(RDI, mem(RDI, 0, R13, 4))  # tok_buf + pos * 4
-    a.mov_r64_r64(RSI, R13)          # start_pos
     a.push(RAX)                      # save next_pos
     a.sub_r64_imm(RSP, 8)            # keep RSP%16==0
+    a.mov_r64_r64(RDI, R13)
+    a.mov_r64_mem(RAX, rip("chat_pos"))
+    a.sub_r64_r64(RDI, RAX)
+    a.shl_r64_imm(RDI, 2)
+    a.add_r64_mem(RDI, rip("prompt_tok_buf"))  # tok_buf + (pos - chat_pos) * 4
+    a.mov_r64_r64(RSI, R13)          # start_pos
     a.call("fn_prefill_batch_hybrid")
     a.add_r64_imm(RSP, 8)
     a.pop(R13)                       # pos = next_pos
@@ -491,6 +576,21 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     if profile:
         a.call("fn_print_hybrid_profile")
 
+    a.cmp_mem64_imm(rip("cfg_chat"), 0)
+    a.je(".h_chat_exit")
+    # If EOS was reached, feed EOS into KV/GDN state before next user turn
+    a.cmp_r64_mem(R14, rip("m_eos_id"))
+    a.jne(".h_chat_save_pos")
+    a.mov_r64_r64(RDI, R14)
+    a.mov_r64_r64(RSI, R13)
+    a.xor_r32_r32(RDX, RDX)
+    a.call("fn_forward_token_hybrid")
+    a.inc_r64(R13)
+    a.label(".h_chat_save_pos")
+    a.mov_mem_r64(rip("chat_pos"), R13)
+    a.jmp(".h_chat_turn")
+
+    a.label(".h_chat_exit")
     a.mov_r64_mem(RDI, rip("cu_ctx"))
     a.call_mem(rip("got_cuCtxDestroy_v2"))
     a.xor_r32_r32(RDI, RDI)
@@ -503,7 +603,7 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     # Helper functions
     emit_syscalls_and_utils(a, ro)
     emit_gpu_metrics(a, ro)
-    emit_cli_parser(a, ro)
+    emit_cli_parser(a, ro, extra_flags=True)
     emit_gguf_and_decode(a, ro)
     emit_bpe_encoder(a, ro)
     emit_cuda_helpers(a, ro)

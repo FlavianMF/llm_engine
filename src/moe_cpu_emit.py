@@ -231,18 +231,31 @@ def emit_moe_cpu_kernels(a: Assembler, ro):
             a.shl_r32_imm(R8, 8)  # bit 8 = qh[0]
 
             for half in range(2):
-                for j in range(4):
-                    a.movzx_r64_mem8(RAX, mem(rk, 2 + s * 8 + half * 4 + j))
+                # Pack 4 grid u32s as two u64s -> vmovq + vpinsrq (cuts Port-5 transfers 2x)
+                for pair_idx in range(2):
+                    j0 = pair_idx * 2
+                    j1 = j0 + 1
+                    a.movzx_r64_mem8(RAX, mem(rk, 2 + s * 8 + half * 4 + j0))
                     a.mov_r32_r32(RCX, R8)
                     a.and_r32_imm(RCX, 256)
                     a.or_r64_r64(RAX, RCX)
-                    a.mov_r32_mem(RDX, mem(R14, 0, RAX, 4))
-                    if j == 0:
-                        a.vmovd_x_r32(XMM11, RDX)
-                    else:
-                        a.vpinsrd_x_r32(XMM11, XMM11, RDX, j)
-                    if not (half == 1 and j == 3):
+                    a.mov_r32_mem(RDX, mem(R14, 0, RAX, 4))  # g_{j0}
+                    a.shr_r32_imm(R8, 1)
+
+                    a.movzx_r64_mem8(RAX, mem(rk, 2 + s * 8 + half * 4 + j1))
+                    a.mov_r32_r32(RCX, R8)
+                    a.and_r32_imm(RCX, 256)
+                    a.or_r64_r64(RAX, RCX)
+                    a.mov_r32_mem(RBX, mem(R14, 0, RAX, 4))  # g_{j1}
+                    if not (half == 1 and pair_idx == 1):
                         a.shr_r32_imm(R8, 1)
+
+                    a.shl_r64_imm(RBX, 32)
+                    a.or_r64_r64(RDX, RBX)
+                    if pair_idx == 0:
+                        a.vmovq_x_r64(XMM11, RDX)
+                    else:
+                        a.vpinsrq_x_r64(XMM11, XMM11, RDX, 1)
 
                 a.vpmovzxbw_y_x(YMM11, XMM11)
                 a.movzx_r64_mem8(RAX, mem(rk, 74 + s * 4 + half * 2))
@@ -255,8 +268,7 @@ def emit_moe_cpu_kernels(a: Assembler, ro):
                 if half == 0:
                     a.vpmaddwd_y(YMM13, YMM11, YMM4)
                 else:
-                    a.vpmaddwd_y(YMM11, YMM11, YMM5)
-                    a.vpaddd_y(YMM11, YMM11, YMM13)
+                    a.vpdpwssd_y(YMM13, YMM11, YMM5)
 
             # Scale: (1 + 2 * nib) * fdk * x_scales[s]
             a.movzx_r64_mem8(RAX, mem(rk, 106 + (s >> 1)))
@@ -269,8 +281,8 @@ def emit_moe_cpu_kernels(a: Assembler, ro):
             a.vmulss(XMM12, XMM12, fdk)
             a.vmulss(XMM12, XMM12, XMM6)
             a.vbroadcastss_y_x(YMM12, XMM12)
-            a.vcvtdq2ps_y(YMM11, YMM11)
-            a.vfmadd231ps_y(acc, YMM11, YMM12)
+            a.vcvtdq2ps_y(YMM13, YMM13)
+            a.vfmadd231ps_y(acc, YMM13, YMM12)
 
     a.add_r64_imm(R10, 110)
     a.add_r64_imm(R11, 110)
@@ -377,15 +389,14 @@ def emit_moe_cpu_kernels(a: Assembler, ro):
             a.vpand_y(YMM11, YMM11, YMM15)
             a.vpshufb_y(YMM11, YMM14, YMM11)
 
-            # Low 16 * YMM4 + High 16 * YMM5 via vpmaddwd
+            # Low 16 * YMM4 + High 16 * YMM5 via AVX-VNNI vpdpwssd
             a.vpmovsxbw_y_x(YMM13, XMM11)
             a.vpmaddwd_y(YMM13, YMM13, YMM4)
             a.vextracti128(XMM11, YMM11, 1)
             a.vpmovsxbw_y_x(YMM11, XMM11)
-            a.vpmaddwd_y(YMM11, YMM11, YMM5)
-            a.vpaddd_y(YMM11, YMM11, YMM13)
-            a.vcvtdq2ps_y(YMM11, YMM11)
-            a.vfmadd231ps_y(acc, YMM11, YMM12)
+            a.vpdpwssd_y(YMM13, YMM11, YMM5)
+            a.vcvtdq2ps_y(YMM13, YMM13)
+            a.vfmadd231ps_y(acc, YMM13, YMM12)
 
     a.add_r64_imm(R10, 136)
     a.add_r64_imm(R11, 136)

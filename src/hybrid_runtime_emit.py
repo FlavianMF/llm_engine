@@ -5,7 +5,8 @@ from x86_64 import (
     Assembler,
     RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
     R8, R9, R10, R11, R12, R13, R14, R15,
-    XMM0, XMM1, XMM2,
+    XMM0, XMM1, XMM2, XMM3, XMM4, XMM5,
+    YMM0, YMM1,
     mem, rip,
 )
 from gguf_emit import (
@@ -87,6 +88,7 @@ def alloc_hybrid_state(st):
     st.alloc("h_exp_hidden", 8)
     st.alloc("h_next_tok", 8)
     st.alloc("h_tok_pos", 8)
+    st.alloc("h_logits", 8)
 
     # CUDA Graph handles for Slice 2 GPU-resident segments
     st.alloc("cu_graph_prefix", 8)
@@ -128,6 +130,7 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     ro.add_bytes("ro_kvalues_iq4nl", kvalues_iq4nl_bytes(), align=16)
     ro.add_bytes("h_f32_one", struct.pack("<f", 1.0), align=16)
     ro.add_bytes("h_f64_neg2", struct.pack("<d", -2.0), align=16)
+    ro.add_bytes("ro_f32_inv2p32", struct.pack("<f", 1.0 / 4294967296.0), align=4)
 
     # Plan summary strings (printed to stderr only when cfg_max_tokens == 0)
     ro.add_cstr("str_hp_1", "HYBRID_PLAN layers=")
@@ -630,6 +633,8 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.mov_r64_r64(R13, RAX)
 
     # Carve out 256B-aligned activation buffers
+    # Pack d_xb (+0), d_topk_ids (+8192), d_topk_w (+8256) contiguously so ONE
+    # 8320-byte pinned DtoHAsync DMA transfers all three in a single graph node!
     fixed_bufs = [
         ("d_x", 16384),
         ("d_xb", 16384),
@@ -654,8 +659,6 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
         ("d_shexp_up", 16384),
         ("d_exp_hidden", 65536),
         ("d_router_logits", 4096),
-        ("d_topk_ids", 256),
-        ("d_topk_w", 256),
         ("d_next_tok", 256),
         ("d_tok_pos", 256),
     ]
@@ -663,6 +666,12 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
         a.mov_mem_r64(rip(sym), R13)
         a.add_r64_imm(R13, sz)
     a.mov_mem_r64(rip("d_logits"), R13)
+    # Alias d_topk_ids = d_xb + 8192 and d_topk_w = d_xb + 8256 (mirrors h_staging layout!)
+    a.mov_r64_mem(RAX, rip("d_xb"))
+    a.lea(RCX, mem(RAX, 8192))
+    a.mov_mem_r64(rip("d_topk_ids"), RCX)
+    a.lea(RCX, mem(RAX, 8256))
+    a.mov_mem_r64(rip("d_topk_w"), RCX)
 
     # 11. Allocate 64 KiB pinned host staging buffer via cuMemHostAlloc
     a.mov_r32_imm32(RDI, 65536)
@@ -1184,26 +1193,13 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # Optional 3 pinned DtoHAsync copies for CPU-resident MoE layers
+    # Coalesced single 8320-byte pinned DtoHAsync DMA (d_xb + d_topk_ids + d_topk_w)
     a.cmp_mem64_imm(mem(RSP, 0), 0)
     a.je(".hrec_pre_done")
 
     a.mov_r64_mem(RDI, rip("h_xb"))
     a.mov_r64_mem(RSI, rip("d_xb"))
-    a.mov_r64_mem(RDX, rip("m_d_model"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_dtoh_async")
-
-    a.mov_r64_mem(RDI, rip("h_topk_ids"))
-    a.mov_r64_mem(RSI, rip("d_topk_ids"))
-    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_dtoh_async")
-
-    a.mov_r64_mem(RDI, rip("h_topk_w"))
-    a.mov_r64_mem(RSI, rip("d_topk_w"))
-    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
-    a.shl_r64_imm(RDX, 2)
+    a.mov_r32_imm32(RDX, 8320)
     a.call("fn_gpu_dtoh_async")
 
     a.label(".hrec_pre_done")
@@ -1505,6 +1501,205 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.ret()
 
     # =========================================================================
+    # fn_hybrid_pick_token() -> rax (next_tok)
+    # Fast path (cfg_greedy != 0 or cfg_temp == 0.0f): returns GPU argmax h_next_tok[0].
+    # Sampled path: DtoHs d_logits -> h_logits, applies temp + top-p nucleus sampling.
+    # =========================================================================
+    a.label("fn_hybrid_pick_token")
+    a.cmp_mem64_imm(rip("cfg_greedy"), 0)
+    a.jne(".hpt_greedy")
+    a.cmp_mem32_imm(rip("cfg_temp"), 0)
+    a.je(".hpt_greedy")
+
+    a.push(RBX)
+    a.push(RBP)
+    a.push(R12)
+    a.push(R13)
+    a.push(R14)
+    a.push(R15)
+    # Stack: 64 * 8 = 512 bytes for top-64 (f32 prob, u32 id) + 24 bytes scratch = 536 (RSP%16==0)
+    a.sub_r64_imm(RSP, 536)
+
+    # Lazy-alloc h_logits (tok_count * 4)
+    a.mov_r64_mem(RDI, rip("h_logits"))
+    a.test_r64_r64(RDI, RDI)
+    a.jnz(".hpt_have_buf")
+    a.mov_r64_mem(RDI, rip("tok_count"))
+    a.shl_r64_imm(RDI, 2)
+    a.call("fn_mmap_anon")
+    a.mov_mem_r64(rip("h_logits"), RAX)
+    a.mov_r64_r64(RDI, RAX)
+
+    a.label(".hpt_have_buf")
+    a.mov_r64_mem(RSI, rip("d_logits"))
+    a.mov_r64_mem(RDX, rip("tok_count"))
+    a.shl_r64_imm(RDX, 2)
+    a.call("fn_gpu_dtoh")
+
+    a.mov_r64_mem(R12, rip("h_logits"))   # logits ptr
+    a.mov_r64_mem(R13, rip("tok_count"))  # N
+
+    # 1. Find max_logit -> xmm4
+    a.vmovss_x_m(XMM4, mem(R12, 0))
+    a.vbroadcastss_y_x(YMM0, XMM4)
+    a.xor_r32_r32(RCX, RCX)
+    a.label(".hpt_max_v")
+    a.lea(RAX, mem(RCX, 8))
+    a.cmp_r64_r64(RAX, R13)
+    a.ja(".hpt_max_s")
+    a.vmaxps_y(YMM0, YMM0, mem(R12, 0, RCX, 4)) if False else None
+    a.vmovups_y_m(YMM1, mem(R12, 0, RCX, 4))
+    a.vmaxps_y(YMM0, YMM0, YMM1)
+    a.add_r64_imm(RCX, 8)
+    a.jmp(".hpt_max_v")
+
+    a.label(".hpt_max_s")
+    a.vextractf128(XMM1, YMM0, 1)
+    a.vmaxps_x(XMM0, XMM0, XMM1)
+    a.vmovhlps(XMM1, XMM1, XMM0)
+    a.vmaxps_x(XMM0, XMM0, XMM1)
+    a.vmovshdup_x(XMM1, XMM0)
+    a.vmaxss(XMM4, XMM0, XMM1)
+    a.label(".hpt_max_tail")
+    a.cmp_r64_r64(RCX, R13)
+    a.jae(".hpt_max_done")
+    a.vmaxss(XMM4, XMM4, mem(R12, 0, RCX, 4)) if False else None
+    a.vmovss_x_m(XMM1, mem(R12, 0, RCX, 4))
+    a.vmaxss(XMM4, XMM4, XMM1)
+    a.inc_r64(RCX)
+    a.jmp(".hpt_max_tail")
+
+    a.label(".hpt_max_done")
+    a.vmovss_m_x(mem(RSP, 512), XMM4)    # [rsp+512] = max_logit
+    a.vmovss_x_m(XMM0, rip("h_f32_one"))
+    a.vdivss(XMM0, XMM0, rip("cfg_temp")) if False else None
+    a.vmovss_x_m(XMM1, rip("cfg_temp"))
+    a.vdivss(XMM0, XMM0, XMM1)
+    a.vmovss_m_x(mem(RSP, 516), XMM0)    # [rsp+516] = inv_temp
+
+    # Zero top-64 table [rsp+0..511]
+    a.xor_r32_r32(RCX, RCX)
+    a.label(".hpt_z")
+    a.cmp_r64_imm(RCX, 64)
+    a.jae(".hpt_z_done")
+    a.mov_mem64_imm32(mem(RSP, 0, RCX, 8), 0)
+    a.inc_r64(RCX)
+    a.jmp(".hpt_z")
+
+    # 2. Scan logits: compute p_i = expf((logit - max) * inv_temp), accumulate sum_p, keep top-64
+    a.label(".hpt_z_done")
+    a.vxorps_x(XMM5, XMM5, XMM5)
+    a.vmovss_m_x(mem(RSP, 520), XMM5)    # [rsp+520] = sum_p
+    a.xor_r32_r32(RBX, RBX)              # i = 0
+
+    a.label(".hpt_scan")
+    a.cmp_r64_r64(RBX, R13)
+    a.jae(".hpt_scan_done")
+    a.vmovss_x_m(XMM0, mem(R12, 0, RBX, 4))
+    a.vsubss(XMM0, XMM0, mem(RSP, 512)) if False else None
+    a.vmovss_x_m(XMM1, mem(RSP, 512))
+    a.vsubss(XMM0, XMM0, XMM1)
+    a.vmulss_m(XMM0, XMM0, mem(RSP, 516))
+    a.call("fn_mc_expf")                 # xmm0 = p_i
+    a.vmovss_x_m(XMM1, mem(RSP, 520))
+    a.vaddss(XMM1, XMM1, XMM0)
+    a.vmovss_m_x(mem(RSP, 520), XMM1)
+
+    # Check if p_i > top64[63].prob
+    a.vmovss_x_m(XMM1, mem(RSP, 63 * 8))
+    a.vucomiss(XMM0, XMM1)
+    a.jbe(".hpt_scan_next")
+
+    # Insertion-sort (p_i, i) into top-64 descending
+    a.vmovd_r32_x(R14, XMM0)             # prob bits
+    a.mov_r32_imm32(RCX, 62)
+    a.label(".hpt_ins")
+    a.cmp_r64_imm(RCX, 0)
+    a.jl(".hpt_ins_put")
+    a.vmovss_x_m(XMM1, mem(RSP, 0, RCX, 8))
+    a.vucomiss(XMM0, XMM1)
+    a.jbe(".hpt_ins_put")
+    a.mov_r64_mem(RAX, mem(RSP, 0, RCX, 8))
+    a.mov_mem_r64(mem(RSP, 8, RCX, 8), RAX)
+    a.dec_r64(RCX)
+    a.jmp(".hpt_ins")
+
+    a.label(".hpt_ins_put")
+    a.inc_r64(RCX)
+    a.mov_mem_r32(mem(RSP, 0, RCX, 8), R14)
+    a.mov_mem_r32(mem(RSP, 4, RCX, 8), RBX)
+
+    a.label(".hpt_scan_next")
+    a.inc_r64(RBX)
+    a.jmp(".hpt_scan")
+
+    # 3. Top-p nucleus cutoff over top-64
+    a.label(".hpt_scan_done")
+    a.vmovss_x_m(XMM2, mem(RSP, 520))    # sum_p
+    a.vmulss_m(XMM2, XMM2, rip("cfg_top_p"))  # cutoff = sum_p * top_p
+    a.vxorps_x(XMM3, XMM3, XMM3)         # nuc_sum = 0
+    a.xor_r32_r32(R15, R15)              # k_lim = 0
+
+    a.label(".hpt_nuc")
+    a.cmp_r64_imm(R15, 64)
+    a.jae(".hpt_nuc_done")
+    a.vmovss_x_m(XMM0, mem(RSP, 0, R15, 8))
+    a.vaddss(XMM3, XMM3, XMM0)
+    a.inc_r64(R15)
+    a.vucomiss(XMM3, XMM2)
+    a.jae(".hpt_nuc_done")
+    a.jmp(".hpt_nuc")
+
+    # 4. xorshift64 RNG -> u in [0, nuc_sum)
+    a.label(".hpt_nuc_done")
+    a.mov_r64_mem(RAX, rip("cfg_seed"))
+    a.test_r64_r64(RAX, RAX)
+    a.jnz(".hpt_rng_nz")
+    a.mov_r64_imm64(RAX, 88172645463325252)
+    a.label(".hpt_rng_nz")
+    a.mov_r64_r64(RCX, RAX)
+    a.shl_r64_imm(RCX, 13); a.xor_r64_r64(RAX, RCX)
+    a.mov_r64_r64(RCX, RAX)
+    a.shr_r64_imm(RCX, 7);  a.xor_r64_r64(RAX, RCX)
+    a.mov_r64_r64(RCX, RAX)
+    a.shl_r64_imm(RCX, 17); a.xor_r64_r64(RAX, RCX)
+    a.mov_mem_r64(rip("cfg_seed"), RAX)
+
+    a.shr_r64_imm(RAX, 32)               # u32
+    a.vcvtsi2ss_r64(XMM0, XMM0, RAX)
+    a.vmulss_m(XMM0, XMM0, rip("ro_f32_inv2p32"))
+    a.vmulss(XMM0, XMM0, XMM3)           # u = rand_01 * nuc_sum
+
+    a.vxorps_x(XMM1, XMM1, XMM1)         # cum = 0
+    a.xor_r32_r32(RCX, RCX)
+    a.label(".hpt_pick")
+    a.vaddss_m(XMM1, XMM1, mem(RSP, 0, RCX, 8)) if False else None
+    a.vmovss_x_m(XMM2, mem(RSP, 0, RCX, 8))
+    a.vaddss(XMM1, XMM1, XMM2)
+    a.vucomiss(XMM1, XMM0)
+    a.jae(".hpt_found")
+    a.inc_r64(RCX)
+    a.cmp_r64_r64(RCX, R15)
+    a.jb(".hpt_pick")
+    a.dec_r64(RCX)
+
+    a.label(".hpt_found")
+    a.mov_r32_mem(RAX, mem(RSP, 4, RCX, 8))
+    a.add_r64_imm(RSP, 536)
+    a.pop(R15)
+    a.pop(R14)
+    a.pop(R13)
+    a.pop(R12)
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
+
+    a.label(".hpt_greedy")
+    a.mov_r64_mem(R8, rip("h_next_tok"))
+    a.mov_r32_mem(RAX, mem(R8, 0))
+    a.ret()
+
+    # =========================================================================
     # fn_forward_token_hybrid(rdi=tok_id, rsi=pos, rdx=compute_logits) -> rax (next_tok)
     # Graph-driven execution: 63 cuGraphLaunch calls instead of ~555 kernel/memcpy calls!
     # =========================================================================
@@ -1641,8 +1836,7 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.call("fn_gpu_graph_launch")
     a.call("fn_gpu_stream_sync")
     _prof_add("prof_gpu_tail_ns")
-    a.mov_r64_mem(R8, rip("h_next_tok"))
-    a.mov_r32_mem(RAX, mem(R8, 0))
+    a.call("fn_hybrid_pick_token")
     a.jmp(".hfwd_ret")
 
     a.label(".hfwd_last_nolog")
@@ -2074,8 +2268,7 @@ def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     a.mov_r64_mem(RDI, rip("cu_graph_last_logits"))
     a.call("fn_gpu_graph_launch")
     a.call("fn_gpu_stream_sync")
-    a.mov_r64_mem(R8, rip("h_next_tok"))
-    a.mov_r32_mem(RAX, mem(R8, 0))
+    a.call("fn_hybrid_pick_token")
     a.jmp(".hpfb_ret")
 
     a.label(".hpfb_ret_zero")

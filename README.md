@@ -32,3 +32,10 @@ python3 bench/prototype_harness.py --mode engine --engine build/engine --tier cp
 python3 bench/prototype_harness.py --mode engine --engine build/engine_gpu --tier gpu --model-profile qwen3-0.6b --threads 8
 python3 bench/prototype_harness.py --mode engine --engine build/engine_hybrid --tier hybrid --model-profile qwen36-moe --threads 10 --ctx 4096
 ```
+
+## Sampling & Interactive Chat (`build/engine_hybrid`)
+
+- `--greedy` or `--temp 0`: Exact GPU argmax.
+- `--temp <f32> --top-p <f32> --seed <u64>`: Temperature + top-p nucleus sampling.
+- `--chat`: Interactive multi-turn chat loop with KV cache and GDN state reuse (`/exit` or `/quit` to exit).
+

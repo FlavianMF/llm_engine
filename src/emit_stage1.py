@@ -5,6 +5,7 @@ Emits a static W^X ELF64 binary (build/engine) and reproducible hex dump (build/
 """
 
 import os
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -13,6 +14,7 @@ from x86_64 import (
     Assembler,
     RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
     R8, R9, R10, R11, R12, R13, R14, R15,
+    XMM0, XMM1, XMM2, XMM3,
     mem, rip,
 )
 from elf64 import (
@@ -99,6 +101,12 @@ class RoData:
 def emit_syscalls_and_utils(a: Assembler, ro: RoData):
     """Emit basic syscall wrappers, string/integer helpers, and METRICS printer."""
 
+    # --- sys_read(rdi=fd, rsi=buf, rdx=len) -> rax ---
+    a.label("sys_read")
+    a.mov_r32_imm32(RAX, SYS_READ)
+    a.syscall()
+    a.ret()
+
     # --- sys_write(rdi=fd, rsi=buf, rdx=len) -> rax ---
     a.label("sys_write")
     a.mov_r32_imm32(RAX, SYS_WRITE)
@@ -179,6 +187,41 @@ def emit_syscalls_and_utils(a: Assembler, ro: RoData):
     a.inc_r64(RDI)
     a.jmp(".pu64_loop")
     a.label(".pu64_done")
+    a.ret()
+
+    # --- fn_parse_f32(rdi=s) -> eax (IEEE-754 f32 bits) ---
+    ro.add_bytes("ro_f32_ten", struct.pack("<f", 10.0), align=4)
+    a.label("fn_parse_f32")
+    a.vxorps_x(XMM0, XMM0, XMM0)          # val = 0.0
+    a.vmovss_x_m(XMM2, rip("ro_f32_ten"))
+    a.label(".pf32_int")
+    a.movzx_r64_mem8(RCX, mem(RDI))
+    a.cmp_r32_imm(RCX, ord("."))
+    a.je(".pf32_dot")
+    a.sub_r32_imm(RCX, ord("0"))
+    a.cmp_r32_imm(RCX, 9)
+    a.ja(".pf32_done")
+    a.vmulss(XMM0, XMM0, XMM2)
+    a.vcvtsi2ss_r32(XMM1, XMM1, RCX)
+    a.vaddss(XMM0, XMM0, XMM1)
+    a.inc_r64(RDI)
+    a.jmp(".pf32_int")
+    a.label(".pf32_dot")
+    a.inc_r64(RDI)
+    a.vmovss_x_m(XMM3, rip("ro_f32_ten"))
+    a.label(".pf32_frac")
+    a.movzx_r64_mem8(RCX, mem(RDI))
+    a.sub_r32_imm(RCX, ord("0"))
+    a.cmp_r32_imm(RCX, 9)
+    a.ja(".pf32_done")
+    a.vcvtsi2ss_r32(XMM1, XMM1, RCX)
+    a.vdivss(XMM1, XMM1, XMM3)
+    a.vaddss(XMM0, XMM0, XMM1)
+    a.vmulss(XMM3, XMM3, XMM2)
+    a.inc_r64(RDI)
+    a.jmp(".pf32_frac")
+    a.label(".pf32_done")
+    a.vmovd_r32_x(RAX, XMM0)
     a.ret()
 
     # --- fn_append_cstr(rdi=dst, rsi=cstr) -> rax (new dst) ---
@@ -320,8 +363,8 @@ def emit_syscalls_and_utils(a: Assembler, ro: RoData):
     a.ret()
 
 
-def emit_cli_parser(a: Assembler, ro: RoData):
-    """Parse -m, -p, -n, -t, -c, --tokens, --greedy, --tier."""
+def emit_cli_parser(a: Assembler, ro: RoData, extra_flags: bool = False):
+    """Parse -m, -p, -n, -t, -c, --tokens, --greedy, --tier (and optional --temp/--top-p/--seed/--chat)."""
     ro.add_cstr("flag_m", "-m")
     ro.add_cstr("flag_p", "-p")
     ro.add_cstr("flag_n", "-n")
@@ -330,6 +373,11 @@ def emit_cli_parser(a: Assembler, ro: RoData):
     ro.add_cstr("flag_tokens", "--tokens")
     ro.add_cstr("flag_greedy", "--greedy")
     ro.add_cstr("flag_tier", "--tier")
+    if extra_flags:
+        ro.add_cstr("flag_temp", "--temp")
+        ro.add_cstr("flag_top_p", "--top-p")
+        ro.add_cstr("flag_seed", "--seed")
+        ro.add_cstr("flag_chat", "--chat")
 
     # fn_parse_cli(rdi=argc, rsi=argv)
     a.label("fn_parse_cli")
@@ -347,6 +395,11 @@ def emit_cli_parser(a: Assembler, ro: RoData):
     a.mov_mem64_imm32(rip("cfg_threads"), 8)
     a.mov_mem64_imm32(rip("cfg_ctx"), 4096)
     a.mov_mem64_imm32(rip("cfg_greedy"), 0)
+    if extra_flags:
+        a.mov_mem64_imm32(rip("cfg_temp"), 0)           # 0.0f (greedy by default)
+        a.mov_mem64_imm32(rip("cfg_top_p"), 0x3F800000) # 1.0f
+        a.mov_mem64_imm32(rip("cfg_seed"), 42)
+        a.mov_mem64_imm32(rip("cfg_chat"), 0)
 
     a.mov_r32_imm32(R14, 1)  # i = 1
     a.label(".cli_loop")
@@ -380,6 +433,36 @@ def emit_cli_parser(a: Assembler, ro: RoData):
     check_val_flag("flag_c", "cfg_ctx", True)
     check_val_flag("flag_tokens", "cfg_tokens_str", False)
     check_val_flag("flag_tier", None, False)
+    if extra_flags:
+        for flbl, tsym, pfn in [
+            ("flag_temp", "cfg_temp", "fn_parse_f32"),
+            ("flag_top_p", "cfg_top_p", "fn_parse_f32"),
+            ("flag_seed", "cfg_seed", "fn_parse_u64"),
+        ]:
+            nxt = a.new_label("cli_next")
+            a.mov_r64_r64(RDI, R15)
+            a.lea(RSI, rip(flbl))
+            a.call("fn_streq")
+            a.test_r32_r32(RAX, RAX)
+            a.jz(nxt)
+            a.inc_r64(R14)
+            a.cmp_r64_r64(R14, R12)
+            a.jge(".cli_done")
+            a.mov_r64_mem(RDI, mem(R13, 0, R14, 8))
+            a.call(pfn)
+            a.mov_mem_r64(rip(tsym), RAX)
+            a.jmp(".cli_adv")
+            a.label(nxt)
+
+        # --chat
+        a.mov_r64_r64(RDI, R15)
+        a.lea(RSI, rip("flag_chat"))
+        a.call("fn_streq")
+        a.test_r32_r32(RAX, RAX)
+        a.jz(".cli_chk_greedy")
+        a.mov_mem64_imm32(rip("cfg_chat"), 1)
+        a.jmp(".cli_adv")
+        a.label(".cli_chk_greedy")
 
     # --greedy
     a.mov_r64_r64(RDI, R15)
