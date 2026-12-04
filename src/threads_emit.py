@@ -52,7 +52,7 @@ def alloc_thread_state(st):
     st.alloc("tp_next_row", 4, align=64)
 
 
-def emit_thread_pool(a: Assembler, moe_only: bool = False):
+def emit_thread_pool(a: Assembler, moe_only: bool = False, unified: bool = False):
     """Emit vCPU pinning, raw clone worker pool, adaptive spin-then-futex barrier, and dispatchers."""
 
     # =========================================================================
@@ -143,7 +143,14 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
     a.push(R14)
     a.mov_r64_r64(R12, RDI)  # tid
 
-    if moe_only:
+    if unified:
+        a.cmp_mem64_imm(rip("tp_op"), OP_MOE_GATE_UP)
+        a.jae(".rwo_moe_entry")
+
+    if moe_only or unified:
+        if unified:
+            a.jmp(".rwo_dense_entry")
+            a.label(".rwo_moe_entry")
         # Dynamic lock-xadd work-stealing: balances hybrid P-cores vs E-cores & page-fault stalls
         a.cmp_mem64_imm(rip("tp_op"), OP_MOE_PREFILL_BATCH)
         a.je(".rwo_moe_pf_loop")
@@ -179,7 +186,9 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
         a.mov_r64_r64(RDI, RAX)
         a.call("fn_moe_cpu_prefill_expert")
         a.jmp(".rwo_moe_pf_loop")
-    else:
+    if not moe_only:
+        if unified:
+            a.label(".rwo_dense_entry")
         a.mov_r64_mem(RAX, rip("tp_op"))
         a.cmp_r32_imm(RAX, OP_QKV)
         a.je(".rwo_qkv")
@@ -479,7 +488,7 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
     a.label(".pbr_done")
     a.ret()
 
-    if moe_only:
+    if moe_only or unified:
         a.label("fn_dispatch_moe_gate_up")
         a.mov_mem64_imm32(rip("tp_op"), OP_MOE_GATE_UP)
         a.mov_mem_r64(rip("tp_out_dim"), RDI)
@@ -494,7 +503,8 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
         a.mov_mem64_imm32(rip("tp_op"), OP_MOE_PREFILL_BATCH)
         a.mov_mem_r64(rip("tp_out_dim"), RDI)
         a.jmp("fn_pool_barrier_run")
-        return
+        if moe_only:
+            return
 
     # =========================================================================
     # fn_dispatch_matvec(rdi=W, rsi=act_q15, rdx=act_scales, rcx=dst_f32, r8=in_dim, r9=out_dim)

@@ -26,9 +26,16 @@ QWEN35_SUFFIX = [248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
 
 
 def alloc_bpe_state(st):
-    """Allocate RW state pointers for BPE token & merge hash tables."""
+    """Allocate RW state pointers for BPE token & merge hash tables and special tokens."""
     st.alloc("tok_ht_ptr", 8)
     st.alloc("merge_ht_ptr", 8)
+    st.alloc("tok_im_start", 8)
+    st.alloc("tok_im_end", 8)
+    st.alloc("tok_endoftext", 8)
+    st.alloc("tok_think_open", 8)
+    st.alloc("tok_think_close", 8)
+    st.alloc("tok_nl", 8)
+    st.alloc("tok_nl2", 8)
 
 
 def emit_bpe_encoder(a: Assembler, ro):
@@ -38,6 +45,15 @@ def emit_bpe_encoder(a: Assembler, ro):
     ro.add_bytes("ro_qwen3_suffix", struct.pack(f"<{len(QWEN3_SUFFIX)}I", *QWEN3_SUFFIX), align=16)
     ro.add_bytes("ro_qwen35_prefix", struct.pack(f"<{len(QWEN35_PREFIX)}I", *QWEN35_PREFIX), align=16)
     ro.add_bytes("ro_qwen35_suffix", struct.pack(f"<{len(QWEN35_SUFFIX)}I", *QWEN35_SUFFIX), align=16)
+
+    # Special token strings for dynamic lookup in fn_bpe_init
+    ro.add_cstr("ro_sp_im_start", "<|im_start|>")
+    ro.add_cstr("ro_sp_im_end", "<|im_end|>")
+    ro.add_cstr("ro_sp_eot", "<|endoftext|>")
+    ro.add_cstr("ro_sp_think_o", "<think>")
+    ro.add_cstr("ro_sp_think_c", "</think>")
+    ro.add_bytes("ro_sp_nl", "Ċ".encode("utf-8"), align=1)
+    ro.add_bytes("ro_sp_nl2", "ĊĊ".encode("utf-8"), align=1)
 
     # =========================================================================
     # fn_fnv1a(rdi=ptr, rsi=len) -> rax (64-bit hash)
@@ -182,6 +198,22 @@ def emit_bpe_encoder(a: Assembler, ro):
     a.jmp(".bi_m_loop")
 
     a.label(".bi_done")
+    # Resolve special tokens dynamically via fn_ht_lookup_tok
+    sp_specs = [
+        ("ro_sp_im_start", len("<|im_start|>"), "tok_im_start"),
+        ("ro_sp_im_end", len("<|im_end|>"), "tok_im_end"),
+        ("ro_sp_eot", len("<|endoftext|>"), "tok_endoftext"),
+        ("ro_sp_think_o", len("<think>"), "tok_think_open"),
+        ("ro_sp_think_c", len("</think>"), "tok_think_close"),
+        ("ro_sp_nl", len("Ċ".encode("utf-8")), "tok_nl"),
+        ("ro_sp_nl2", len("ĊĊ".encode("utf-8")), "tok_nl2"),
+    ]
+    for sp_lbl, sp_len, sp_sym in sp_specs:
+        a.lea(RDI, rip(sp_lbl))
+        a.mov_r32_imm32(RSI, sp_len)
+        a.call("fn_ht_lookup_tok")
+        a.mov_mem_r64(rip(sp_sym), RAX)
+
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)
@@ -650,6 +682,181 @@ def emit_bpe_encoder(a: Assembler, ro):
         a.inc_r64(R14)
 
     a.mov_r64_r64(RAX, R14)
+    a.pop(R15)
+    a.pop(R14)
+    a.pop(R13)
+    a.pop(R12)
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_bpe_encode_raw(rdi=ptr, rsi=len, rdx=out_u32_buf, rcx=max_tokens) -> rax (n_tokens)
+    # Encodes [ptr, ptr+len) with Qwen2 pre-tokenizer + BPE, NO chat framing.
+    # Clamps chunks to <= 200 bytes to stay within fn_bpe_encode_chunk's 256-sym stack.
+    # Stops cleanly if total_tokens >= max_tokens (returns max_tokens + 1 on overflow).
+    # =========================================================================
+    a.label("fn_bpe_encode_raw")
+    a.push(RBX)
+    a.push(RBP)
+    a.push(R12)
+    a.push(R13)
+    a.push(R14)
+    a.push(R15)
+    a.sub_r64_imm(RSP, 24)  # [rsp+0]=end_ptr, [rsp+8]=max_tokens, RSP%16==0
+
+    a.mov_r64_r64(R12, RDI)          # p = ptr
+    a.lea(RAX, mem(RDI, 0, RSI, 1))  # end = ptr + len
+    a.mov_mem_r64(mem(RSP, 0), RAX)
+    a.mov_mem_r64(mem(RSP, 8), RCX)  # max_tokens
+    a.mov_r64_r64(R13, RDX)          # out_buf
+    a.xor_r32_r32(R14, R14)          # total_tokens = 0
+
+    a.label(".er_loop")
+    a.cmp_r64_mem(R12, mem(RSP, 0))
+    a.jae(".er_done")
+    a.cmp_r64_mem(R14, mem(RSP, 8))
+    a.jae(".er_overflow")
+
+    a.movzx_r64_mem8(RBX, mem(R12, 0))
+    a.mov_r64_r64(R15, R12)  # chunk_start = p
+
+    # Case A: digit (single digit per chunk)
+    a.mov_r64_r64(RDI, RBX)
+    a.call("fn_is_digit")
+    a.test_r32_r32(RAX, RAX)
+    a.jz(".er_chk_letter")
+    a.inc_r64(R12)
+    a.jmp(".er_emit_chunk")
+
+    # Case B: letter -> consecutive letters (max 200 bytes)
+    a.label(".er_chk_letter")
+    a.mov_r64_r64(RDI, RBX)
+    a.call("fn_is_letter")
+    a.test_r32_r32(RAX, RAX)
+    a.jz(".er_chk_pfx_letter")
+    a.label(".er_eat_letters")
+    a.inc_r64(R12)
+    a.cmp_r64_mem(R12, mem(RSP, 0))
+    a.jae(".er_emit_chunk")
+    a.mov_r64_r64(RAX, R12)
+    a.sub_r64_r64(RAX, R15)
+    a.cmp_r64_imm(RAX, 200)
+    a.jae(".er_emit_chunk")
+    a.movzx_r64_mem8(RDI, mem(R12, 0))
+    a.call("fn_is_letter")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".er_eat_letters")
+    a.jmp(".er_emit_chunk")
+
+    # Case C: non-newline prefix followed by letter
+    a.label(".er_chk_pfx_letter")
+    a.cmp_r32_imm(RBX, ord("\n"))
+    a.je(".er_newline")
+    a.cmp_r32_imm(RBX, ord("\r"))
+    a.je(".er_newline")
+    a.lea(RAX, mem(R12, 1))
+    a.cmp_r64_mem(RAX, mem(RSP, 0))
+    a.jae(".er_chk_punct")
+    a.movzx_r64_mem8(RDI, mem(R12, 1))
+    a.call("fn_is_letter")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".er_eat_letters")
+
+    # Case D: punctuation / symbols
+    a.label(".er_chk_punct")
+    a.cmp_r32_imm(RBX, ord(" "))
+    a.je(".er_space")
+    a.cmp_r32_imm(RBX, ord("\t"))
+    a.je(".er_space")
+    a.label(".er_eat_punct")
+    a.inc_r64(R12)
+    a.cmp_r64_mem(R12, mem(RSP, 0))
+    a.jae(".er_emit_chunk")
+    a.mov_r64_r64(RAX, R12)
+    a.sub_r64_r64(RAX, R15)
+    a.cmp_r64_imm(RAX, 200)
+    a.jae(".er_emit_chunk")
+    a.movzx_r64_mem8(RDI, mem(R12, 0))
+    a.cmp_r32_imm(RDI, ord(" "))
+    a.je(".er_emit_chunk")
+    a.cmp_r32_imm(RDI, ord("\t"))
+    a.je(".er_emit_chunk")
+    a.cmp_r32_imm(RDI, ord("\n"))
+    a.je(".er_emit_chunk")
+    a.cmp_r32_imm(RDI, ord("\r"))
+    a.je(".er_emit_chunk")
+    a.mov_r64_r64(RBP, RDI)
+    a.call("fn_is_letter")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".er_emit_chunk")
+    a.mov_r64_r64(RDI, RBP)
+    a.call("fn_is_digit")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".er_emit_chunk")
+    a.jmp(".er_eat_punct")
+
+    # Case E: space
+    a.label(".er_space")
+    a.cmp_r32_imm(RBX, ord(" "))
+    a.jne(".er_single_ws")
+    a.lea(RAX, mem(R12, 1))
+    a.cmp_r64_mem(RAX, mem(RSP, 0))
+    a.jae(".er_single_ws")
+    a.movzx_r64_mem8(RDI, mem(R12, 1))
+    a.cmp_r32_imm(RDI, ord(" "))
+    a.je(".er_single_ws")
+    a.cmp_r32_imm(RDI, ord("\n"))
+    a.je(".er_single_ws")
+    a.cmp_r32_imm(RDI, ord("\r"))
+    a.je(".er_single_ws")
+    a.call("fn_is_digit")
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".er_single_ws")
+    a.inc_r64(R12)
+    a.jmp(".er_eat_punct")
+
+    a.label(".er_single_ws")
+    a.inc_r64(R12)
+    a.jmp(".er_emit_chunk")
+
+    # Case F: newlines
+    a.label(".er_newline")
+    a.inc_r64(R12)
+    a.cmp_r64_mem(R12, mem(RSP, 0))
+    a.jae(".er_emit_chunk")
+    a.mov_r64_r64(RAX, R12)
+    a.sub_r64_r64(RAX, R15)
+    a.cmp_r64_imm(RAX, 200)
+    a.jae(".er_emit_chunk")
+    a.movzx_r64_mem8(RAX, mem(R12, 0))
+    a.cmp_r32_imm(RAX, ord("\n"))
+    a.je(".er_newline")
+    a.cmp_r32_imm(RAX, ord("\r"))
+    a.je(".er_newline")
+
+    a.label(".er_emit_chunk")
+    # Ensure room for up to (R12 - R15) tokens in out_buf
+    a.mov_r64_r64(RSI, R12)
+    a.sub_r64_r64(RSI, R15)
+    a.lea(RAX, mem(R14, 0, RSI, 1))
+    a.cmp_r64_mem(RAX, mem(RSP, 8))
+    a.ja(".er_overflow")
+    a.mov_r64_r64(RDI, R15)
+    a.lea(RDX, mem(R13, 0, R14, 4))
+    a.call("fn_bpe_encode_chunk")
+    a.add_r64_r64(R14, RAX)
+    a.jmp(".er_loop")
+
+    a.label(".er_overflow")
+    a.mov_r64_mem(RAX, mem(RSP, 8))
+    a.inc_r64(RAX)
+    a.jmp(".er_ret")
+
+    a.label(".er_done")
+    a.mov_r64_r64(RAX, R14)
+    a.label(".er_ret")
+    a.add_r64_imm(RSP, 24)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)

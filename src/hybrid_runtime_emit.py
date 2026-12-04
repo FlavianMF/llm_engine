@@ -46,6 +46,7 @@ def alloc_hybrid_state(st):
     st.alloc("n_recr_layers", 8)
     st.alloc("n_gpu_exp_layers", 8)
     st.alloc("n_cpu_exp_layers", 8)
+    st.alloc("hybrid_vram_reserve", 8)
 
     # Recurrent GDN & Conv1D state buffers in VRAM
     st.alloc("d_ssm_state", 8)
@@ -758,12 +759,14 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.jnz(".hplan_cpu")
     a.mov_r64_mem(RAX, mem(RSP, 48))  # live_free
     a.mov_r64_imm64(RCX, VRAM_LIVE_FREE_FLOOR_BYTES)
+    a.add_r64_mem(RCX, rip("hybrid_vram_reserve"))
     a.add_r64_r64(RCX, RBX)
     a.cmp_r64_r64(RAX, RCX)
     a.jb(".hplan_cpu")
 
-    # Check (b): vram_alloc_bytes + RBX <= vram_ceiling
+    # Check (b): vram_alloc_bytes + RBX + hybrid_vram_reserve <= vram_ceiling
     a.mov_r64_mem(RAX, rip("vram_alloc_bytes"))
+    a.add_r64_mem(RAX, rip("hybrid_vram_reserve"))
     a.add_r64_r64(RAX, RBX)
     a.cmp_r64_mem(RAX, rip("vram_ceiling"))
     a.ja(".hplan_cpu")

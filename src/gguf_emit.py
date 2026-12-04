@@ -172,6 +172,8 @@ def alloc_gguf_state(st):
     st.alloc("tok_table_ptr", 8)  # array of {u64 ptr, u64 len}
     st.alloc("merge_count", 8)
     st.alloc("merge_raw_ptr", 8)  # pointer to first merge in mmap
+    st.alloc("m_model_name_ptr", 8)
+    st.alloc("m_model_name_len", 8)
 
     # Global tensor pointers & byte sizes
     st.alloc("w_token_embd", 8)
@@ -328,6 +330,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
         ro.add_cstr(lbl, s)
     ro.add_cstr("k_tokens", "tokenizer.ggml.tokens")
     ro.add_cstr("k_merges", "tokenizer.ggml.merges")
+    ro.add_cstr("k_gen_name", "general.name")
 
     # Global tensor names
     ro.add_cstr("tn_embd", "token_embd.weight")
@@ -487,11 +490,26 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.mov_r32_imm32(RCX, len("tokenizer.ggml.merges"))
     a.call("fn_memeq")
     a.test_r32_r32(RAX, RAX)
-    a.jz(".kv_skip")
+    a.jz(".kv_chk_gen_name")
     a.mov_r64_mem(RAX, mem(RBX, 4))  # merge_count
     a.mov_mem_r64(rip("merge_count"), RAX)
     a.lea(RAX, mem(RBX, 12))
     a.mov_mem_r64(rip("merge_raw_ptr"), RAX)
+    a.jmp(".kv_skip")
+
+    # Match general.name (GGUF string: u64 len + bytes)
+    a.label(".kv_chk_gen_name")
+    a.mov_r64_r64(RDI, R13)
+    a.mov_r64_r64(RSI, R12)
+    a.lea(RDX, rip("k_gen_name"))
+    a.mov_r32_imm32(RCX, len("general.name"))
+    a.call("fn_memeq")
+    a.test_r32_r32(RAX, RAX)
+    a.jz(".kv_skip")
+    a.mov_r64_mem(RAX, mem(RBX, 0))
+    a.mov_mem_r64(rip("m_model_name_len"), RAX)
+    a.lea(RAX, mem(RBX, 8))
+    a.mov_mem_r64(rip("m_model_name_ptr"), RAX)
 
     # Default: skip value using fn_gguf_skip_val
     a.label(".kv_skip")
