@@ -23,7 +23,7 @@ MAP_PRIVATE = 2
 MAP_ANONYMOUS = 0x20
 MADV_HUGEPAGE = 14
 
-# Per-layer tensor slot indices (11 tensors per Qwen3 layer)
+# Per-layer tensor slot indices (28 tensors covering Qwen3 dense + Qwen3.5/3.6 hybrid MoE)
 SLOT_ATTN_NORM = 0
 SLOT_ATTN_Q = 1
 SLOT_ATTN_K = 2
@@ -35,7 +35,24 @@ SLOT_FFN_NORM = 7
 SLOT_FFN_GATE = 8
 SLOT_FFN_UP = 9
 SLOT_FFN_DOWN = 10
-LAYER_SLOTS = 11
+SLOT_ATTN_QKV = 11
+SLOT_ATTN_GATE = 12
+SLOT_SSM_CONV1D = 13
+SLOT_SSM_ALPHA = 14
+SLOT_SSM_BETA = 15
+SLOT_SSM_DT_BIAS = 16
+SLOT_SSM_A = 17
+SLOT_SSM_NORM = 18
+SLOT_SSM_OUT = 19
+SLOT_FFN_GATE_INP = 20
+SLOT_FFN_GATE_INP_SHEXP = 21
+SLOT_FFN_GATE_SHEXP = 22
+SLOT_FFN_UP_SHEXP = 23
+SLOT_FFN_DOWN_SHEXP = 24
+SLOT_FFN_GATE_EXPS = 25
+SLOT_FFN_UP_EXPS = 26
+SLOT_FFN_DOWN_EXPS = 27
+LAYER_SLOTS = 28
 MAX_LAYERS = 64
 
 LAYER_SUFFIXES = [
@@ -47,9 +64,41 @@ LAYER_SUFFIXES = [
     ("attn_k_norm.weight", SLOT_ATTN_K_NORM),
     ("attn_output.weight", SLOT_ATTN_OUTPUT),
     ("ffn_norm.weight", SLOT_FFN_NORM),
+    ("post_attention_norm.weight", SLOT_FFN_NORM),
     ("ffn_gate.weight", SLOT_FFN_GATE),
     ("ffn_up.weight", SLOT_FFN_UP),
     ("ffn_down.weight", SLOT_FFN_DOWN),
+    ("attn_qkv.weight", SLOT_ATTN_QKV),
+    ("attn_gate.weight", SLOT_ATTN_GATE),
+    ("ssm_conv1d.weight", SLOT_SSM_CONV1D),
+    ("ssm_alpha.weight", SLOT_SSM_ALPHA),
+    ("ssm_beta.weight", SLOT_SSM_BETA),
+    ("ssm_dt.bias", SLOT_SSM_DT_BIAS),
+    ("ssm_a", SLOT_SSM_A),
+    ("ssm_norm.weight", SLOT_SSM_NORM),
+    ("ssm_out.weight", SLOT_SSM_OUT),
+    ("ffn_gate_inp.weight", SLOT_FFN_GATE_INP),
+    ("ffn_gate_inp_shexp.weight", SLOT_FFN_GATE_INP_SHEXP),
+    ("ffn_gate_shexp.weight", SLOT_FFN_GATE_SHEXP),
+    ("ffn_up_shexp.weight", SLOT_FFN_UP_SHEXP),
+    ("ffn_down_shexp.weight", SLOT_FFN_DOWN_SHEXP),
+    ("ffn_gate_exps.weight", SLOT_FFN_GATE_EXPS),
+    ("ffn_up_exps.weight", SLOT_FFN_UP_EXPS),
+    ("ffn_down_exps.weight", SLOT_FFN_DOWN_EXPS),
+]
+
+# GGML quantization block sizes (elements/block) and byte sizes (bytes/block) indexed by GGML type 0..31
+GGML_BLCK_SIZES = [
+    1, 1, 32, 32, 1, 1, 32, 32,       # 0:F32, 1:F16, 2:Q4_0, 3:Q4_1, 6:Q5_0, 7:Q5_1
+    32, 32, 256, 256, 256, 256, 256, 256,  # 8:Q8_0, 9:Q8_1, 10:Q2_K..15:Q8_K
+    256, 256, 256, 256, 32, 256, 256, 256, # 16..23: IQ2..IQ4_XS (21:IQ3_S, 23:IQ4_XS)
+    1, 1, 1, 1, 1, 256, 1, 1,         # 24..31 (30:BF16)
+]
+GGML_TYPE_SIZES = [
+    4, 2, 18, 20, 1, 1, 22, 24,       # 0..7
+    34, 36, 84, 110, 144, 176, 210, 292,   # 8..15
+    66, 74, 98, 50, 18, 110, 82, 136,      # 16..23 (21:IQ3_S=110B, 23:IQ4_XS=136B)
+    1, 2, 4, 8, 8, 56, 2, 1,          # 24..31
 ]
 
 
@@ -105,21 +154,38 @@ def alloc_gguf_state(st):
     st.alloc("m_rms_eps", 8)     # f32 in low 4 bytes
     st.alloc("m_eos_id", 8)
 
+    # MoE & hybrid-attention hyperparameters (qwen35moe / qwen3moe)
+    st.alloc("m_n_experts", 8)
+    st.alloc("m_n_experts_used", 8)
+    st.alloc("m_d_ff_exp", 8)
+    st.alloc("m_d_ff_shexp", 8)
+    st.alloc("m_rope_dim", 8)
+    st.alloc("m_full_attn_interval", 8)
+    st.alloc("m_ssm_conv_kernel", 8)
+    st.alloc("m_ssm_state_size", 8)
+    st.alloc("m_ssm_group_count", 8)
+    st.alloc("m_ssm_dt_rank", 8)
+    st.alloc("m_ssm_inner_size", 8)
+
     # Tokenizer mmap pointers
     st.alloc("tok_count", 8)
     st.alloc("tok_table_ptr", 8)  # array of {u64 ptr, u64 len}
     st.alloc("merge_count", 8)
     st.alloc("merge_raw_ptr", 8)  # pointer to first merge in mmap
 
-    # Global tensor pointers
+    # Global tensor pointers & byte sizes
     st.alloc("w_token_embd", 8)
     st.alloc("w_output_norm", 8)
     st.alloc("w_output", 8)
+    st.alloc("ws_token_embd", 8)
+    st.alloc("ws_output_norm", 8)
+    st.alloc("ws_output", 8)
 
-    # Per-layer tensor pointers: [MAX_LAYERS][LAYER_SLOTS] of u64
+    # Per-layer tensor pointers & byte sizes: [MAX_LAYERS][LAYER_SLOTS] of u64
     st.alloc("w_layers", MAX_LAYERS * LAYER_SLOTS * 8, align=64)
+    st.alloc("ws_layers", MAX_LAYERS * LAYER_SLOTS * 8, align=64)
 
-    # Tensor quantization types (GGML type u32 stored as u8: 0=F32, 8=Q8_0, 12=Q4_K, 14=Q6_K)
+    # Tensor quantization types (GGML type u32 stored as u8: 0=F32, 8=Q8_0, 12=Q4_K, 14=Q6_K, 21=IQ3_S, 23=IQ4_XS)
     st.alloc("wt_token_embd", 8)
     st.alloc("wt_output", 8)
     st.alloc("wt_layers", MAX_LAYERS * LAYER_SLOTS, align=64)
@@ -136,6 +202,10 @@ def emit_gguf_and_decode(a: Assembler, ro):
     # GGUF scalar type byte sizes (index 0..12)
     gguf_sizes = bytes([1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8, 0, 0, 0])
     ro.add_bytes("ro_gguf_type_sizes", gguf_sizes, align=16)
+
+    # GGML quant block sizes & byte sizes (u16[32] each)
+    ro.add_bytes("ro_ggml_blck_size", struct.pack("<32H", *GGML_BLCK_SIZES), align=16)
+    ro.add_bytes("ro_ggml_type_size", struct.pack("<32H", *GGML_TYPE_SIZES), align=16)
 
     # --- fn_mmap_anon(rdi=size) -> rax (ptr) ---
     a.label("fn_mmap_anon")
@@ -221,7 +291,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.label(".gsv_arr_done")
     a.ret()
 
-    # Register KV key strings in rodata
+    # Register KV key strings in rodata (both qwen3.* and qwen35moe.*)
     kv_u32_keys = [
         ("k_n_layers", "qwen3.block_count", "m_n_layers"),
         ("k_d_model", "qwen3.embedding_length", "m_d_model"),
@@ -230,10 +300,29 @@ def emit_gguf_and_decode(a: Assembler, ro):
         ("k_n_kv_heads", "qwen3.attention.head_count_kv", "m_n_kv_heads"),
         ("k_head_dim", "qwen3.attention.key_length", "m_head_dim"),
         ("k_eos_id", "tokenizer.ggml.eos_token_id", "m_eos_id"),
+        # qwen35moe keys
+        ("k35_n_layers", "qwen35moe.block_count", "m_n_layers"),
+        ("k35_d_model", "qwen35moe.embedding_length", "m_d_model"),
+        ("k35_n_heads", "qwen35moe.attention.head_count", "m_n_heads"),
+        ("k35_n_kv_heads", "qwen35moe.attention.head_count_kv", "m_n_kv_heads"),
+        ("k35_head_dim", "qwen35moe.attention.key_length", "m_head_dim"),
+        ("k35_n_exp", "qwen35moe.expert_count", "m_n_experts"),
+        ("k35_n_exp_used", "qwen35moe.expert_used_count", "m_n_experts_used"),
+        ("k35_d_ff_exp", "qwen35moe.expert_feed_forward_length", "m_d_ff_exp"),
+        ("k35_d_ff_shexp", "qwen35moe.expert_shared_feed_forward_length", "m_d_ff_shexp"),
+        ("k35_rope_dim", "qwen35moe.rope.dimension_count", "m_rope_dim"),
+        ("k35_full_attn", "qwen35moe.full_attention_interval", "m_full_attn_interval"),
+        ("k35_ssm_conv", "qwen35moe.ssm.conv_kernel", "m_ssm_conv_kernel"),
+        ("k35_ssm_state", "qwen35moe.ssm.state_size", "m_ssm_state_size"),
+        ("k35_ssm_grp", "qwen35moe.ssm.group_count", "m_ssm_group_count"),
+        ("k35_ssm_dt", "qwen35moe.ssm.time_step_rank", "m_ssm_dt_rank"),
+        ("k35_ssm_inner", "qwen35moe.ssm.inner_size", "m_ssm_inner_size"),
     ]
     kv_f32_keys = [
         ("k_rope_base", "qwen3.rope.freq_base", "m_rope_base"),
         ("k_rms_eps", "qwen3.attention.layer_norm_rms_epsilon", "m_rms_eps"),
+        ("k35_rope_base", "qwen35moe.rope.freq_base", "m_rope_base"),
+        ("k35_rms_eps", "qwen35moe.attention.layer_norm_rms_epsilon", "m_rms_eps"),
     ]
     for lbl, s, _ in kv_u32_keys + kv_f32_keys:
         ro.add_cstr(lbl, s)
@@ -244,8 +333,8 @@ def emit_gguf_and_decode(a: Assembler, ro):
     ro.add_cstr("tn_embd", "token_embd.weight")
     ro.add_cstr("tn_out_norm", "output_norm.weight")
     ro.add_cstr("tn_output", "output.weight")
-    for sfx, idx in LAYER_SUFFIXES:
-        ro.add_cstr(f"tsfx_{idx}", sfx)
+    for idx_i, (sfx, _slot) in enumerate(LAYER_SUFFIXES):
+        ro.add_cstr(f"tsfx_{idx_i}", sfx)
 
     # --- fn_load_gguf(rdi=path_cstr) -> rax (0 on ok, -1 on err) ---
     a.label("fn_load_gguf")
@@ -254,7 +343,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.push(R13)
     a.push(R14)
     a.push(R15)
-    a.sub_r64_imm(RSP, 176)  # 144B struct stat + scratch ([rsp+144]=off, [rsp+152]=L, [rsp+160]=ttype)
+    a.sub_r64_imm(RSP, 192)  # 144B struct stat + scratch ([rsp+144]=off, [rsp+152]=L, [rsp+160]=ttype, [rsp+168]=nbytes)
 
     # openat(AT_FDCWD, path, O_RDONLY, 0)
     a.mov_r64_r64(RSI, RDI)
@@ -417,6 +506,20 @@ def emit_gguf_and_decode(a: Assembler, ro):
 
     # --- Loop over Tensor Infos ---
     a.label(".kv_done")
+    # Default m_rope_dim = m_head_dim if unset; m_full_attn_interval = 1 if unset
+    a.mov_r64_mem(RAX, rip("m_rope_dim"))
+    a.test_r64_r64(RAX, RAX)
+    a.jnz(".kv_has_rdim")
+    a.mov_r64_mem(RAX, rip("m_head_dim"))
+    a.mov_mem_r64(rip("m_rope_dim"), RAX)
+    a.label(".kv_has_rdim")
+    a.mov_r64_mem(RAX, rip("m_full_attn_interval"))
+    a.test_r64_r64(RAX, RAX)
+    a.jnz(".kv_has_fai")
+    a.mov_r32_imm32(RAX, 1)
+    a.mov_mem_r64(rip("m_full_attn_interval"), RAX)
+    a.label(".kv_has_fai")
+
     a.mov_r64_mem(R15, rip("gguf_n_tensors"))
 
     a.label(".t_loop")
@@ -429,10 +532,38 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.lea(RBX, mem(R13, 0, R12, 1))   # points to n_dims (u32)
     a.mov_r32_mem(RCX, mem(RBX))      # n_dims
     a.add_r64_imm(RBX, 4)
-    a.lea(RBX, mem(RBX, 0, RCX, 8))   # skip n_dims * u64 dims
+
+    # Multiply all dims -> RAX = ne_total, advancing RBX past n_dims * u64
+    a.mov_r32_imm32(RAX, 1)
+    a.label(".t_dim_mul")
+    a.test_r32_r32(RCX, RCX)
+    a.jz(".t_dim_done")
+    a.mov_r64_mem(RDX, mem(RBX))
+    a.imul_r64_r64(RAX, RDX)
+    a.add_r64_imm(RBX, 8)
+    a.dec_r64(RCX)
+    a.jmp(".t_dim_mul")
+    a.label(".t_dim_done")
+
     # Now [rbx] = ttype (u32), [rbx+4] = rel_offset (u64)
-    a.mov_r32_mem(RAX, mem(RBX, 0))   # ttype
-    a.mov_mem_r64(mem(RSP, 160), RAX) # save ttype
+    a.mov_r32_mem(R8, mem(RBX, 0))    # ttype
+    a.mov_mem_r64(mem(RSP, 160), R8)  # save ttype
+    # Compute nbytes = (ne_total / blck_size[ttype]) * type_size[ttype]
+    a.cmp_r32_imm(R8, 32)
+    a.jae(".t_sz_zero")
+    a.lea(R9, rip("ro_ggml_blck_size"))
+    a.movzx_r64_mem16(R10, mem(R9, 0, R8, 2))
+    a.xor_r32_r32(RDX, RDX)
+    a.div_r64(R10)                    # rax = ne_total / blck_size
+    a.lea(R9, rip("ro_ggml_type_size"))
+    a.movzx_r64_mem16(R10, mem(R9, 0, R8, 2))
+    a.imul_r64_r64(RAX, R10)          # rax = nbytes
+    a.jmp(".t_sz_store")
+    a.label(".t_sz_zero")
+    a.xor_r32_r32(RAX, RAX)
+    a.label(".t_sz_store")
+    a.mov_mem_r64(mem(RSP, 168), RAX) # save nbytes
+
     a.mov_r64_mem(R10, mem(RBX, 4))   # rel_offset (store +1 so offset 0 is non-zero!)
     a.inc_r64(R10)
     a.add_r64_imm(RBX, 12)            # advance to next tensor info
@@ -470,11 +601,11 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.mov_r64_r64(R13, RDI)
     a.mov_r64_r64(R12, R9)
 
-    for sfx, slot in LAYER_SUFFIXES:
+    for idx_i, (sfx, slot) in enumerate(LAYER_SUFFIXES):
         nxt = a.new_label("tsfx_n")
         a.mov_r64_r64(RDI, R13)
         a.mov_r64_r64(RSI, R12)
-        a.lea(RDX, rip(f"tsfx_{slot}"))
+        a.lea(RDX, rip(f"tsfx_{idx_i}"))
         a.mov_r32_imm32(RCX, len(sfx))
         a.call("fn_memeq")
         a.test_r32_r32(RAX, RAX)
@@ -486,6 +617,9 @@ def emit_gguf_and_decode(a: Assembler, ro):
         a.lea(RCX, rip("w_layers"))
         a.mov_r64_mem(R10, mem(RSP, 144))
         a.mov_mem_r64(mem(RCX, 0, RAX, 8), R10)
+        a.lea(RCX, rip("ws_layers"))
+        a.mov_r64_mem(R10, mem(RSP, 168))
+        a.mov_mem_r64(mem(RCX, 0, RAX, 8), R10)
         a.lea(RCX, rip("wt_layers"))
         a.mov_r64_mem(R10, mem(RSP, 160))
         a.mov_mem_r8(mem(RCX, 0, RAX, 1), R10)
@@ -495,10 +629,10 @@ def emit_gguf_and_decode(a: Assembler, ro):
 
     # Global tensors
     a.label(".t_chk_globals")
-    for lbl, s, sym, tsym in [
-        ("tn_embd", "token_embd.weight", "w_token_embd", "wt_token_embd"),
-        ("tn_out_norm", "output_norm.weight", "w_output_norm", None),
-        ("tn_output", "output.weight", "w_output", "wt_output"),
+    for lbl, s, sym, ssym, tsym in [
+        ("tn_embd", "token_embd.weight", "w_token_embd", "ws_token_embd", "wt_token_embd"),
+        ("tn_out_norm", "output_norm.weight", "w_output_norm", "ws_output_norm", None),
+        ("tn_output", "output.weight", "w_output", "ws_output", "wt_output"),
     ]:
         nxt = a.new_label("tglob_n")
         a.mov_r64_r64(RDI, R13)
@@ -510,6 +644,8 @@ def emit_gguf_and_decode(a: Assembler, ro):
         a.jz(nxt)
         a.mov_r64_mem(R10, mem(RSP, 144))
         a.mov_mem_r64(rip(sym), R10)
+        a.mov_r64_mem(R10, mem(RSP, 168))
+        a.mov_mem_r64(rip(ssym), R10)
         if tsym is not None:
             a.mov_r64_mem(R10, mem(RSP, 160))
             a.mov_mem_r64(rip(tsym), R10)
@@ -570,7 +706,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.jnz(".t_fix_layers")
 
     a.xor_r32_r32(RAX, RAX)  # return 0
-    a.add_r64_imm(RSP, 176)
+    a.add_r64_imm(RSP, 192)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)
@@ -580,7 +716,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
 
     a.label(".gguf_err")
     a.mov_r64_imm32(RAX, -1)
-    a.add_r64_imm(RSP, 176)
+    a.add_r64_imm(RSP, 192)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)

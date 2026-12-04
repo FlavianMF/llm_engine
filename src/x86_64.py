@@ -740,10 +740,18 @@ class Assembler:
     def vfmadd213ps_y(self, d, s1, s2): self._vex_rr(0xA8, 1, 1, 2, 0, d, s1, s2)
     def vfnmadd231ps_y(self, d, s1, s2): self._vex_rr(0xBC, 1, 1, 2, 0, d, s1, s2)
 
-    # Integer AVX2 for Q15/Q8_0 matvec
+    # Integer AVX2 for Q15/Q8_0/IQ3_S/IQ4_XS/Q6_K matvec
     def vpmovsxbw_y_m(self, dst, m: Mem): self._vex_rm(0x20, 1, 1, 2, 0, dst, 0, m)
     def vpmovsxbw_y_x(self, dst, src): self._vex_rr(0x20, 1, 1, 2, 0, dst, 0, src)
     def vpmovsxbd_y_m(self, dst, m: Mem): self._vex_rm(0x21, 1, 1, 2, 0, dst, 0, m)
+    def vpmovsxbd_y_x(self, dst, src): self._vex_rr(0x21, 1, 1, 2, 0, dst, 0, src)
+    def vpmovzxbd_y_x(self, dst, src): self._vex_rr(0x31, 1, 1, 2, 0, dst, 0, src)
+    def vpshufb_x(self, d, s1, s2): self._vex_rr(0x00, 0, 1, 2, 0, d, s1, s2)
+    def vpand_x(self, d, s1, s2): self._vex_rr(0xDB, 0, 1, 1, 0, d, s1, s2)
+    def vpsrlw_x(self, d, s, imm8): self._vex_rr(0x71, 0, 1, 1, 0, 2, d, s, imm8=imm8)
+    def vpsrldq_x(self, d, s, imm8): self._vex_rr(0x73, 0, 1, 1, 0, 3, d, s, imm8=imm8)
+    def vxorps_y_m(self, d, s1, m: Mem): self._vex_rm(0x57, 1, 0, 1, 0, d, s1, m)
+    def vpinsrd_x_r32(self, d, s1, r32, imm8): self._vex_rr(0x22, 0, 1, 3, 0, d, s1, r32, imm8=imm8)
     def vpmaddwd_y(self, d, s1, s2): self._vex_rr(0xF5, 1, 1, 1, 0, d, s1, s2)
     def vpmaddwd_y_m(self, d, s1, m: Mem): self._vex_rm(0xF5, 1, 1, 1, 0, d, s1, m)
     def vpaddd_y(self, d, s1, s2): self._vex_rr(0xFE, 1, 1, 1, 0, d, s1, s2)

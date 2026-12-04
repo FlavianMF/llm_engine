@@ -22,6 +22,8 @@ OP_MATVEC = 0
 OP_QKV = 1
 OP_GATE_UP_SWIGLU = 2
 OP_ATTN = 3
+OP_MOE_GATE_UP = 4
+OP_MOE_DOWN = 5
 
 
 def alloc_thread_state(st):
@@ -47,7 +49,7 @@ def alloc_thread_state(st):
     st.alloc("tp_sleeping", 4, align=4)
 
 
-def emit_thread_pool(a: Assembler):
+def emit_thread_pool(a: Assembler, moe_only: bool = False):
     """Emit vCPU pinning, raw clone worker pool, adaptive spin-then-futex barrier, and dispatchers."""
 
     # =========================================================================
@@ -129,7 +131,8 @@ def emit_thread_pool(a: Assembler):
 
     # =========================================================================
     # fn_run_worker_op(rdi=tid)
-    # Executes OP_MATVEC, OP_QKV, or OP_GATE_UP_SWIGLU for worker tid.
+    # Executes OP_MATVEC, OP_QKV, OP_GATE_UP_SWIGLU, OP_ATTN (Stage 1)
+    # or OP_MOE_GATE_UP, OP_MOE_DOWN (Stage 2B moe_only=True).
     # =========================================================================
     a.label("fn_run_worker_op")
     a.push(R12)
@@ -137,146 +140,161 @@ def emit_thread_pool(a: Assembler):
     a.push(R14)
     a.mov_r64_r64(R12, RDI)  # tid
 
-    a.mov_r64_mem(RAX, rip("tp_op"))
-    a.cmp_r32_imm(RAX, OP_QKV)
-    a.je(".rwo_qkv")
-    a.cmp_r32_imm(RAX, OP_GATE_UP_SWIGLU)
-    a.je(".rwo_gate_up")
-    a.cmp_r32_imm(RAX, OP_ATTN)
-    a.je(".rwo_attn")
+    if moe_only:
+        a.mov_r64_r64(RDI, R12)
+        a.mov_r64_mem(RSI, rip("tp_out_dim"))
+        a.call("fn_slice_bounds")  # r9=start, rax=end
+        a.cmp_r64_r64(R9, RAX)
+        a.jae(".rwo_done")
+        a.mov_r64_r64(RDI, R9)
+        a.mov_r64_r64(RSI, RAX)
+        a.cmp_mem64_imm(rip("tp_op"), OP_MOE_DOWN)
+        a.je(".rwo_moe_dn")
+        a.call("fn_moe_cpu_gate_up_slice")
+        a.jmp(".rwo_done")
+        a.label(".rwo_moe_dn")
+        a.call("fn_moe_cpu_down_slice")
+    else:
+        a.mov_r64_mem(RAX, rip("tp_op"))
+        a.cmp_r32_imm(RAX, OP_QKV)
+        a.je(".rwo_qkv")
+        a.cmp_r32_imm(RAX, OP_GATE_UP_SWIGLU)
+        a.je(".rwo_gate_up")
+        a.cmp_r32_imm(RAX, OP_ATTN)
+        a.je(".rwo_attn")
 
-    # --- OP_MATVEC ---
-    a.mov_r64_r64(RDI, R12)
-    a.mov_r64_mem(RSI, rip("tp_out_dim"))
-    a.call("fn_slice_bounds")  # r9=start, rax=end
-    a.cmp_r64_r64(R9, RAX)
-    a.jae(".rwo_done")
-    a.mov_r64_mem(RDI, rip("tp_W"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst_f32"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
-    a.jmp(".rwo_done")
+        # --- OP_MATVEC ---
+        a.mov_r64_r64(RDI, R12)
+        a.mov_r64_mem(RSI, rip("tp_out_dim"))
+        a.call("fn_slice_bounds")  # r9=start, rax=end
+        a.cmp_r64_r64(R9, RAX)
+        a.jae(".rwo_done")
+        a.mov_r64_mem(RDI, rip("tp_W"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst_f32"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
+        a.jmp(".rwo_done")
 
-    # --- OP_QKV (Q, K, V in one barrier) ---
-    a.label(".rwo_qkv")
-    # 1. Q slice
-    a.mov_r64_r64(RDI, R12)
-    a.mov_r64_mem(RSI, rip("tp_out_dim"))
-    a.call("fn_slice_bounds")
-    a.cmp_r64_r64(R9, RAX)
-    a.jae(".rwo_kv")
-    a.mov_r64_mem(RDI, rip("tp_W"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst_f32"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
+        # --- OP_QKV (Q, K, V in one barrier) ---
+        a.label(".rwo_qkv")
+        # 1. Q slice
+        a.mov_r64_r64(RDI, R12)
+        a.mov_r64_mem(RSI, rip("tp_out_dim"))
+        a.call("fn_slice_bounds")
+        a.cmp_r64_r64(R9, RAX)
+        a.jae(".rwo_kv")
+        a.mov_r64_mem(RDI, rip("tp_W"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst_f32"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
 
-    # 2. K and V slices (same out_dim2 = kv_dim)
-    a.label(".rwo_kv")
-    a.mov_r64_r64(RDI, R12)
-    a.mov_r64_mem(RSI, rip("tp_out_dim2"))
-    a.call("fn_slice_bounds")
-    a.cmp_r64_r64(R9, RAX)
-    a.jae(".rwo_done")
-    a.mov_r64_r64(R13, R9)   # save kv_start
-    a.mov_r64_r64(R14, RAX)  # save kv_end
+        # 2. K and V slices (same out_dim2 = kv_dim)
+        a.label(".rwo_kv")
+        a.mov_r64_r64(RDI, R12)
+        a.mov_r64_mem(RSI, rip("tp_out_dim2"))
+        a.call("fn_slice_bounds")
+        a.cmp_r64_r64(R9, RAX)
+        a.jae(".rwo_done")
+        a.mov_r64_r64(R13, R9)   # save kv_start
+        a.mov_r64_r64(R14, RAX)  # save kv_end
 
-    # K
-    a.mov_r64_mem(RDI, rip("tp_W2"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst2"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
+        # K
+        a.mov_r64_mem(RDI, rip("tp_W2"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst2"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
 
-    # V
-    a.mov_r64_r64(R9, R13)
-    a.mov_r64_r64(RAX, R14)
-    a.mov_r64_mem(RDI, rip("tp_W3"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst3"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
-    a.jmp(".rwo_done")
+        # V
+        a.mov_r64_r64(R9, R13)
+        a.mov_r64_r64(RAX, R14)
+        a.mov_r64_mem(RDI, rip("tp_W3"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst3"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
+        a.jmp(".rwo_done")
 
-    # --- OP_GATE_UP_SWIGLU (Gate + Up + L1-hot SwiGLU in one barrier) ---
-    a.label(".rwo_gate_up")
-    a.mov_r64_r64(RDI, R12)
-    a.mov_r64_mem(RSI, rip("tp_out_dim"))
-    a.call("fn_slice_bounds")
-    a.cmp_r64_r64(R9, RAX)
-    a.jae(".rwo_done")
-    a.mov_r64_r64(R13, R9)   # save start
-    a.mov_r64_r64(R14, RAX)  # save end
+        # --- OP_GATE_UP_SWIGLU (Gate + Up + L1-hot SwiGLU in one barrier) ---
+        a.label(".rwo_gate_up")
+        a.mov_r64_r64(RDI, R12)
+        a.mov_r64_mem(RSI, rip("tp_out_dim"))
+        a.call("fn_slice_bounds")
+        a.cmp_r64_r64(R9, RAX)
+        a.jae(".rwo_done")
+        a.mov_r64_r64(R13, R9)   # save start
+        a.mov_r64_r64(R14, RAX)  # save end
 
-    # Gate
-    a.mov_r64_mem(RDI, rip("tp_W"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst_f32"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
+        # Gate
+        a.mov_r64_mem(RDI, rip("tp_W"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst_f32"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
 
-    # Up
-    a.mov_r64_r64(R9, R13)
-    a.mov_r64_r64(RAX, R14)
-    a.mov_r64_mem(RDI, rip("tp_W2"))
-    a.mov_r64_mem(RSI, rip("tp_act_q15"))
-    a.mov_r64_mem(RDX, rip("tp_act_scales"))
-    a.mov_r64_mem(RCX, rip("tp_dst2"))
-    a.mov_r64_mem(R8, rip("tp_in_dim"))
-    a.call("fn_matvec_q8_0_q15")
+        # Up
+        a.mov_r64_r64(R9, R13)
+        a.mov_r64_r64(RAX, R14)
+        a.mov_r64_mem(RDI, rip("tp_W2"))
+        a.mov_r64_mem(RSI, rip("tp_act_q15"))
+        a.mov_r64_mem(RDX, rip("tp_act_scales"))
+        a.mov_r64_mem(RCX, rip("tp_dst2"))
+        a.mov_r64_mem(R8, rip("tp_in_dim"))
+        a.call("fn_matvec_q8_0_q15")
 
-    # SwiGLU on [R13, R14) while both slices are hot in L1d
-    a.mov_r64_mem(RDI, rip("tp_dst_f32"))
-    a.lea(RDI, mem(RDI, 0, R13, 4))
-    a.mov_r64_mem(RSI, rip("tp_dst2"))
-    a.lea(RSI, mem(RSI, 0, R13, 4))
-    a.mov_r64_r64(RDX, R14)
-    a.sub_r64_r64(RDX, R13)
-    a.call("fn_swiglu")
-    a.jmp(".rwo_done")
+        # SwiGLU on [R13, R14) while both slices are hot in L1d
+        a.mov_r64_mem(RDI, rip("tp_dst_f32"))
+        a.lea(RDI, mem(RDI, 0, R13, 4))
+        a.mov_r64_mem(RSI, rip("tp_dst2"))
+        a.lea(RSI, mem(RSI, 0, R13, 4))
+        a.mov_r64_r64(RDX, R14)
+        a.sub_r64_r64(RDX, R13)
+        a.call("fn_swiglu")
+        a.jmp(".rwo_done")
 
-    # --- OP_ATTN (parallel GQA attention across query heads) ---
-    a.label(".rwo_attn")
-    # Partition n_heads (tp_out_dim) across tp_n_threads
-    a.mov_r64_mem(RAX, rip("tp_out_dim"))     # n_heads
-    a.mov_r32_mem(R11, rip("tp_n_threads"))
-    a.xor_r32_r32(RDX, RDX)
-    a.div_r64(R11)                            # rax = base, rdx = rem
-    a.cmp_r64_r64(R12, RDX)
-    a.jae(".rwo_a_ge")
-    a.lea(R8, mem(RAX, 1))
-    a.mov_r64_r64(R9, R12)
-    a.imul_r64_r64(R9, R8)
-    a.lea(RCX, mem(R9, 0, R8, 1))
-    a.jmp(".rwo_a_call")
-    a.label(".rwo_a_ge")
-    a.lea(R8, mem(RAX, 1))
-    a.mov_r64_r64(R9, RDX)
-    a.imul_r64_r64(R9, R8)
-    a.mov_r64_r64(R8, R12)
-    a.sub_r64_r64(R8, RDX)
-    a.imul_r64_r64(R8, RAX)
-    a.add_r64_r64(R9, R8)
-    a.lea(RCX, mem(R9, 0, RAX, 1))
-    a.label(".rwo_a_call")
-    a.cmp_r64_r64(R9, RCX)
-    a.jae(".rwo_done")
-    # scores_buf = act_scores + tid * cfg_ctx * 4
-    a.mov_r64_mem(R8, rip("cfg_ctx"))
-    a.shl_r64_imm(R8, 2)
-    a.imul_r64_r64(R8, R12)
-    a.add_r64_mem(R8, rip("act_scores"))
-    a.mov_r64_mem(RDI, rip("tp_W"))        # layer
-    a.mov_r64_mem(RSI, rip("tp_in_dim"))   # pos
-    a.mov_r64_r64(RDX, R9)                 # qh_start
-    # RCX already has qh_end
-    a.call("fn_attention_heads")
+        # --- OP_ATTN (parallel GQA attention across query heads) ---
+        a.label(".rwo_attn")
+        # Partition n_heads (tp_out_dim) across tp_n_threads
+        a.mov_r64_mem(RAX, rip("tp_out_dim"))     # n_heads
+        a.mov_r32_mem(R11, rip("tp_n_threads"))
+        a.xor_r32_r32(RDX, RDX)
+        a.div_r64(R11)                            # rax = base, rdx = rem
+        a.cmp_r64_r64(R12, RDX)
+        a.jae(".rwo_a_ge")
+        a.lea(R8, mem(RAX, 1))
+        a.mov_r64_r64(R9, R12)
+        a.imul_r64_r64(R9, R8)
+        a.lea(RCX, mem(R9, 0, R8, 1))
+        a.jmp(".rwo_a_call")
+        a.label(".rwo_a_ge")
+        a.lea(R8, mem(RAX, 1))
+        a.mov_r64_r64(R9, RDX)
+        a.imul_r64_r64(R9, R8)
+        a.mov_r64_r64(R8, R12)
+        a.sub_r64_r64(R8, RDX)
+        a.imul_r64_r64(R8, RAX)
+        a.add_r64_r64(R9, R8)
+        a.lea(RCX, mem(R9, 0, RAX, 1))
+        a.label(".rwo_a_call")
+        a.cmp_r64_r64(R9, RCX)
+        a.jae(".rwo_done")
+        # scores_buf = act_scores + tid * cfg_ctx * 4
+        a.mov_r64_mem(R8, rip("cfg_ctx"))
+        a.shl_r64_imm(R8, 2)
+        a.imul_r64_r64(R8, R12)
+        a.add_r64_mem(R8, rip("act_scores"))
+        a.mov_r64_mem(RDI, rip("tp_W"))        # layer
+        a.mov_r64_mem(RSI, rip("tp_in_dim"))   # pos
+        a.mov_r64_r64(RDX, R9)                 # qh_start
+        # RCX already has qh_end
+        a.call("fn_attention_heads")
 
     a.label(".rwo_done")
     a.pop(R14)
@@ -434,6 +452,18 @@ def emit_thread_pool(a: Assembler):
 
     a.label(".pbr_done")
     a.ret()
+
+    if moe_only:
+        a.label("fn_dispatch_moe_gate_up")
+        a.mov_mem64_imm32(rip("tp_op"), OP_MOE_GATE_UP)
+        a.mov_mem_r64(rip("tp_out_dim"), RDI)
+        a.jmp("fn_pool_barrier_run")
+
+        a.label("fn_dispatch_moe_down")
+        a.mov_mem64_imm32(rip("tp_op"), OP_MOE_DOWN)
+        a.mov_mem_r64(rip("tp_out_dim"), RDI)
+        a.jmp("fn_pool_barrier_run")
+        return
 
     # =========================================================================
     # fn_dispatch_matvec(rdi=W, rsi=act_q15, rdx=act_scales, rcx=dst_f32, r8=in_dim, r9=out_dim)

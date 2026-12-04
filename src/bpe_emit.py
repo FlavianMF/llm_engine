@@ -20,6 +20,10 @@ FNV_PRIME = 1099511628211
 QWEN3_PREFIX = [151644, 872, 198]
 QWEN3_SUFFIX = [151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
 
+# Qwen3.5 / Qwen3.6 chat framing tokens (248,320 vocab, enable_thinking=false)
+QWEN35_PREFIX = [248045, 846, 198]
+QWEN35_SUFFIX = [248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+
 
 def alloc_bpe_state(st):
     """Allocate RW state pointers for BPE token & merge hash tables."""
@@ -32,6 +36,8 @@ def emit_bpe_encoder(a: Assembler, ro):
 
     ro.add_bytes("ro_qwen3_prefix", struct.pack(f"<{len(QWEN3_PREFIX)}I", *QWEN3_PREFIX), align=16)
     ro.add_bytes("ro_qwen3_suffix", struct.pack(f"<{len(QWEN3_SUFFIX)}I", *QWEN3_SUFFIX), align=16)
+    ro.add_bytes("ro_qwen35_prefix", struct.pack(f"<{len(QWEN35_PREFIX)}I", *QWEN35_PREFIX), align=16)
+    ro.add_bytes("ro_qwen35_suffix", struct.pack(f"<{len(QWEN35_SUFFIX)}I", *QWEN35_SUFFIX), align=16)
 
     # =========================================================================
     # fn_fnv1a(rdi=ptr, rsi=len) -> rax (64-bit hash)
@@ -501,8 +507,12 @@ def emit_bpe_encoder(a: Assembler, ro):
     a.mov_r64_r64(R13, RSI)  # out_buf
     a.xor_r32_r32(R14, R14)  # total_tokens = 0
 
-    # 1. Emit Qwen3 chat prefix
+    # 1. Emit Qwen3 / Qwen3.5 chat prefix (select by tok_count > 200000)
     a.lea(R8, rip("ro_qwen3_prefix"))
+    a.cmp_mem64_imm(rip("tok_count"), 200000)
+    a.jbe(".ep_pfx_q3")
+    a.lea(R8, rip("ro_qwen35_prefix"))
+    a.label(".ep_pfx_q3")
     for i in range(len(QWEN3_PREFIX)):
         a.mov_r32_mem(RAX, mem(R8, i * 4))
         a.mov_mem_r32(mem(R13, 0, R14, 4), RAX)
@@ -627,9 +637,13 @@ def emit_bpe_encoder(a: Assembler, ro):
     a.add_r64_r64(R14, RAX)
     a.jmp(".ep_loop")
 
-    # 3. Emit Qwen3 chat suffix
+    # 3. Emit Qwen3 / Qwen3.5 chat suffix
     a.label(".ep_suffix")
     a.lea(R8, rip("ro_qwen3_suffix"))
+    a.cmp_mem64_imm(rip("tok_count"), 200000)
+    a.jbe(".ep_sfx_q3")
+    a.lea(R8, rip("ro_qwen35_suffix"))
+    a.label(".ep_sfx_q3")
     for i in range(len(QWEN3_SUFFIX)):
         a.mov_r32_mem(RAX, mem(R8, i * 4))
         a.mov_mem_r32(mem(R13, 0, R14, 4), RAX)

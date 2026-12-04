@@ -17,6 +17,7 @@ CUDA_SYMS = [
     "cuMemGetInfo_v2",
     "cuMemAlloc_v2",
     "cuMemFree_v2",
+    "cuMemHostAlloc",
     "cuMemcpyHtoD_v2",
     "cuMemcpyDtoH_v2",
     "cuMemcpyHtoDAsync_v2",
@@ -34,6 +35,7 @@ CUDA_SYMS = [
 ]
 
 VRAM_HEADROOM_BYTES = 512 * 1024 * 1024  # 512 MiB reserved for Windows/DWM
+VRAM_HARD_CAP_BYTES = 7639 * 1024 * 1024  # <= 7639 MiB hard cap on 8151 MiB RTX 5050
 
 
 def alloc_cuda_state(st):
@@ -150,6 +152,11 @@ def emit_cuda_helpers(a: Assembler, ro):
     a.cmp_r64_r64(RAX, RDX)
     a.jbe("fn_vram_oom")
     a.sub_r64_r64(RAX, RDX)
+    a.mov_r64_imm64(RDX, VRAM_HARD_CAP_BYTES)
+    a.cmp_r64_r64(RAX, RDX)
+    a.jbe(".ci_cap_ok")
+    a.mov_r64_r64(RAX, RDX)
+    a.label(".ci_cap_ok")
     a.mov_mem_r64(rip("vram_ceiling"), RAX)
 
     # Record initial vram_used_mib = (total - free) >> 20
@@ -196,6 +203,22 @@ def emit_cuda_helpers(a: Assembler, ro):
     a.ret()
 
     a.label(".ga_fail")
+    a.mov_r64_r64(RDI, RAX)
+    a.call("fn_cuda_die")
+
+    # --- fn_gpu_host_alloc(rdi=bytes) -> rax (pinned host ptr) ---
+    a.label("fn_gpu_host_alloc")
+    a.sub_r64_imm(RSP, 24)  # [rsp+0]=pp, RSP%16==0
+    a.mov_r64_r64(RSI, RDI) # bytesize
+    a.lea(RDI, mem(RSP, 0)) # &pp
+    a.xor_r32_r32(RDX, RDX) # flags = 0 (portable/pinned)
+    a.call_mem(rip("got_cuMemHostAlloc"))
+    a.test_r32_r32(RAX, RAX)
+    a.jnz(".gha_alloc_fail")
+    a.mov_r64_mem(RAX, mem(RSP, 0))
+    a.add_r64_imm(RSP, 24)
+    a.ret()
+    a.label(".gha_alloc_fail")
     a.mov_r64_r64(RDI, RAX)
     a.call("fn_cuda_die")
 

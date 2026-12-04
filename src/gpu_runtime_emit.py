@@ -62,9 +62,9 @@ def alloc_gpu_runtime_state(st):
     st.alloc("kv_kv_stride", 8)
     st.alloc("kv_layer_stride", 8)
 
-    # Kernel launch argument buffer (16 x u64 values + 16 x u64 pointers to them)
-    st.alloc("k_args", 16 * 8, align=64)
-    st.alloc("k_ptrs", 16 * 8, align=64)
+    # Kernel launch argument buffer (20 x u64 values + 20 x u64 pointers to them)
+    st.alloc("k_args", 20 * 8, align=64)
+    st.alloc("k_ptrs", 20 * 8, align=64)
     st.alloc("host_next_tok", 8)
     st.alloc("host_tok_pos", 8)
 
