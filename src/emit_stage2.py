@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python stdlib byte-emitter for Stage 2A Raw Machine Code LLM Engine (RTX 5050 GPU).
+
+Emits a W^X dynamic ELF64 binary (build/engine_gpu) and reproducible hex dump (build/engine_gpu.hex)
+linked directly against libcuda.so.1 via R_X86_64_GLOB_DAT (zero libc.so.6, zero DT_VERNEED).
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from x86_64 import (
+    Assembler,
+    RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+    mem, rip,
+)
+from elf64 import (
+    BASE_VADDR, PAGE_SIZE, DynamicLayout, align_up, write_elf_and_hex,
+)
+from emit_stage1 import StateLayout, RoData, emit_syscalls_and_utils, emit_cli_parser
+from gguf_emit import alloc_gguf_state, emit_gguf_and_decode
+from bpe_emit import alloc_bpe_state, emit_bpe_encoder
+from cuda_emit import CUDA_SYMS, alloc_cuda_state, emit_cuda_helpers
+from gpu_runtime_emit import alloc_gpu_runtime_state, emit_gpu_runtime
+
+
+def emit_gpu_metrics(a: Assembler, ro: RoData):
+    """Emit fn_print_metrics_gpu() printing dynamic vram_used_mib."""
+    ro.add_cstr("str_gm_pt", "METRICS prompt_tokens=")
+    ro.add_cstr("str_gm_gt", " gen_tokens=")
+    ro.add_cstr("str_gm_pp", " pp_ms=")
+    ro.add_cstr("str_gm_tg", " tg_ms=")
+    ro.add_cstr("str_gm_vr", " vram_used_mib=")
+    ro.add_cstr("str_gm_rss", " peak_rss_mib=")
+
+    a.label("fn_print_metrics_gpu")
+    a.push(RBX)
+    a.push(R12)
+    a.sub_r64_imm(RSP, 264)
+    a.mov_r64_r64(RBX, RSP)
+    a.mov_r64_r64(RDI, RBX)
+
+    a.lea(RSI, rip("str_gm_pt"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(RDI, RAX)
+    a.mov_r64_mem(RSI, rip("st_prompt_tokens"))
+    a.call("fn_append_u64")
+
+    a.mov_r64_r64(RDI, RAX)
+    a.lea(RSI, rip("str_gm_gt"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(RDI, RAX)
+    a.mov_r64_mem(RSI, rip("st_gen_tokens"))
+    a.call("fn_append_u64")
+
+    a.mov_r64_r64(RDI, RAX)
+    a.lea(RSI, rip("str_gm_pp"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(RDI, RAX)
+    a.mov_r64_mem(RSI, rip("st_pp_ns"))
+    a.call("fn_append_ms")
+
+    a.mov_r64_r64(RDI, RAX)
+    a.lea(RSI, rip("str_gm_tg"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(RDI, RAX)
+    a.mov_r64_mem(RSI, rip("st_tg_ns"))
+    a.call("fn_append_ms")
+
+    a.mov_r64_r64(RDI, RAX)
+    a.lea(RSI, rip("str_gm_vr"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(RDI, RAX)
+    a.mov_r64_mem(RSI, rip("st_vram_used_mib"))
+    a.call("fn_append_u64")
+
+    a.mov_r64_r64(RDI, RAX)
+    a.lea(RSI, rip("str_gm_rss"))
+    a.call("fn_append_cstr")
+    a.mov_r64_r64(R12, RAX)
+    a.call("fn_peak_rss_mib")
+    a.mov_r64_r64(RDI, R12)
+    a.mov_r64_r64(RSI, RAX)
+    a.call("fn_append_u64")
+
+    a.mov_mem8_imm8(mem(RAX), ord("\n"))
+    a.inc_r64(RAX)
+
+    a.mov_r64_r64(RDX, RAX)
+    a.sub_r64_r64(RDX, RBX)
+    a.mov_r32_imm32(RDI, 2)
+    a.mov_r64_r64(RSI, RBX)
+    a.call("sys_write")
+
+    a.add_r64_imm(RSP, 264)
+    a.pop(R12)
+    a.pop(RBX)
+    a.ret()
+
+
+def build_stage2(out_bin="build/engine_gpu", out_hex="build/engine_gpu.hex"):
+    """Build Stage 2A VRAM-resident GPU engine (W^X dynamic ELF64 + PTX ISA 9.0)."""
+    dyn = DynamicLayout(["libcuda.so.1"], CUDA_SYMS, base_vaddr=BASE_VADDR)
+    a = Assembler(base_vaddr=dyn.rx_code_vaddr)
+    ro = RoData()
+    st = StateLayout()
+    st.offset = dyn.bss_start_off  # Reserve .dynamic + GOT at start of RW segment
+
+    # CLI & metrics state
+    st.alloc("cfg_model_path", 8)
+    st.alloc("cfg_prompt", 8)
+    st.alloc("cfg_tokens_str", 8)
+    st.alloc("cfg_max_tokens", 8)
+    st.alloc("cfg_threads", 8)
+    st.alloc("cfg_ctx", 8)
+    st.alloc("cfg_greedy", 8)
+
+    st.alloc("st_prompt_tokens", 8)
+    st.alloc("st_gen_tokens", 8)
+    st.alloc("st_pp_ns", 8)
+    st.alloc("st_tg_ns", 8)
+
+    alloc_gguf_state(st)
+    alloc_bpe_state(st)
+    alloc_cuda_state(st)
+    alloc_gpu_runtime_state(st)
+    st.alloc("prompt_tok_buf", 8)
+    st.alloc("prompt_tok_cnt", 8)
+
+    # Entry point: _start (RSP % 16 == 0)
+    a.label("_start")
+    a.mov_r64_mem(RDI, mem(RSP, 0))  # argc
+    a.lea(RSI, mem(RSP, 8))          # argv
+    a.and_r64_imm(RSP, -16)          # keep 16-byte alignment
+    a.call("fn_parse_cli")
+
+    # Load GGUF metadata + mmap weights
+    a.mov_r64_mem(RDI, rip("cfg_model_path"))
+    a.test_r64_r64(RDI, RDI)
+    a.jz(".fail_exit")
+    a.call("fn_load_gguf")
+    a.test_r64_r64(RAX, RAX)
+    a.js(".fail_exit")
+
+    # Init CUDA, enforce VRAM guard, load PTX ISA 9.0 module, upload weights + KV cache + RoPE
+    a.call("fn_gpu_init_runtime")
+
+    # Allocate prompt token buffer (64 KiB = up to 16384 u32 tokens)
+    a.mov_r32_imm32(RDI, 65536)
+    a.call("fn_mmap_anon")
+    a.mov_mem_r64(rip("prompt_tok_buf"), RAX)
+
+    # Parse --tokens if provided; otherwise initialize BPE and encode -p
+    a.mov_r64_mem(RDI, rip("cfg_tokens_str"))
+    a.test_r64_r64(RDI, RDI)
+    a.jz(".use_bpe_prompt")
+    a.mov_r64_mem(RSI, rip("prompt_tok_buf"))
+    a.call("fn_parse_tokens_csv")
+    a.jmp(".prompt_ready")
+
+    a.label(".use_bpe_prompt")
+    a.mov_r64_mem(RDI, rip("cfg_prompt"))
+    a.test_r64_r64(RDI, RDI)
+    a.jz(".fail_exit")
+    a.call("fn_bpe_init")
+    a.mov_r64_mem(RDI, rip("cfg_prompt"))
+    a.mov_r64_mem(RSI, rip("prompt_tok_buf"))
+    a.call("fn_encode_prompt")
+
+    a.label(".prompt_ready")
+    a.mov_mem_r64(rip("prompt_tok_cnt"), RAX)
+    a.mov_mem_r64(rip("st_prompt_tokens"), RAX)
+
+    # --- Prefill loop: tokens 0 .. prompt_cnt - 1 ---
+    a.call("fn_now_ns")
+    a.mov_r64_r64(R15, RAX)  # t_pp_start
+
+    a.mov_r64_mem(R12, rip("prompt_tok_cnt"))  # n_prompt
+    a.xor_r32_r32(R13, R13)                    # pos = 0
+    a.xor_r32_r32(R14, R14)                    # next_tok = 0
+
+    a.label(".pp_loop")
+    a.cmp_r64_r64(R13, R12)
+    a.jae(".pp_done")
+    a.mov_r64_mem(RAX, rip("prompt_tok_buf"))
+    a.mov_r32_mem(RDI, mem(RAX, 0, R13, 4))    # tok_id
+    a.mov_r64_r64(RSI, R13)                    # pos
+    a.lea(RCX, mem(R13, 1))
+    a.xor_r32_r32(RDX, RDX)
+    a.cmp_r64_r64(RCX, R12)
+    a.jne(".pp_no_logits")
+    a.mov_r32_imm32(RDX, 1)
+    a.label(".pp_no_logits")
+    a.call("fn_forward_token_gpu")
+    a.mov_r64_r64(R14, RAX)
+    a.inc_r64(R13)
+    a.jmp(".pp_loop")
+
+    a.label(".pp_done")
+    a.call("fn_now_ns")
+    a.sub_r64_r64(RAX, R15)
+    a.mov_mem_r64(rip("st_pp_ns"), RAX)
+
+    # --- Decode loop: generate up to cfg_max_tokens ---
+    a.call("fn_now_ns")
+    a.mov_r64_r64(R15, RAX)  # t_tg_start
+    a.xor_r32_r32(RBX, RBX)  # gen_count = 0
+    a.sub_r64_imm(RSP, 512)  # decode scratch buffer (16B aligned)
+
+    a.label(".tg_loop")
+    a.cmp_r64_mem(RBX, rip("cfg_max_tokens"))
+    a.jae(".tg_done")
+    a.cmp_r64_mem(R14, rip("m_eos_id"))
+    a.je(".tg_done")
+
+    # Decode R14 -> stdout
+    a.mov_r64_r64(RDI, R14)
+    a.mov_r64_r64(RSI, RSP)
+    a.call("fn_decode_token")
+    a.mov_r64_r64(RDX, RAX)
+    a.mov_r32_imm32(RDI, 1)
+    a.mov_r64_r64(RSI, RSP)
+    a.call("sys_write")
+
+    a.inc_r64(RBX)
+    a.cmp_r64_mem(RBX, rip("cfg_max_tokens"))
+    a.jae(".tg_done")
+
+    # Forward generated token R14 at pos R13
+    a.mov_r64_r64(RDI, R14)
+    a.mov_r64_r64(RSI, R13)
+    a.mov_r32_imm32(RDX, 1)
+    a.call("fn_forward_token_gpu")
+    a.mov_r64_r64(R14, RAX)
+    a.inc_r64(R13)
+    a.jmp(".tg_loop")
+
+    a.label(".tg_done")
+    a.add_r64_imm(RSP, 512)
+    a.mov_mem_r64(rip("st_gen_tokens"), RBX)
+    a.call("fn_now_ns")
+    a.sub_r64_r64(RAX, R15)
+    a.mov_mem_r64(rip("st_tg_ns"), RAX)
+
+    a.call("fn_print_metrics_gpu")
+
+    a.mov_r64_mem(RDI, rip("cu_ctx"))
+    a.call_mem(rip("got_cuCtxDestroy_v2"))
+
+    a.xor_r32_r32(RDI, RDI)
+    a.call("sys_exit_group")
+
+    a.label(".fail_exit")
+    a.mov_r32_imm32(RDI, 1)
+    a.call("sys_exit_group")
+
+    # Helper functions
+    emit_syscalls_and_utils(a, ro)
+    emit_gpu_metrics(a, ro)
+    emit_cli_parser(a, ro)
+    emit_gguf_and_decode(a, ro)
+    emit_bpe_encoder(a, ro)
+    emit_cuda_helpers(a, ro)
+    emit_gpu_runtime(a, ro)
+
+    ro.emit_into(a)
+
+    rx_filesz = dyn.rx_code_off + len(a.buf)
+    rw_file_off = align_up(rx_filesz, PAGE_SIZE)
+    rw_vaddr = BASE_VADDR + rw_file_off
+
+    for sym, got_off in dyn.got_offsets.items():
+        a.define_extern(f"got_{sym}", rw_vaddr + got_off)
+    for name, off in st.symbols.items():
+        a.define_extern(name, rw_vaddr + off)
+    a.resolve()
+
+    elf_bytes, _ = dyn.build_elf64(
+        bytes(a.buf),
+        entry_offset=a.labels["_start"],
+        rw_memsz=st.size,
+    )
+    write_elf_and_hex(elf_bytes, out_bin, out_hex)
+    print(f"Emitted {out_bin} ({len(elf_bytes)} bytes, RX={len(a.buf)} B, RW_memsz={st.size} B) and {out_hex}")
+
+
+if __name__ == "__main__":
+    build_stage2()

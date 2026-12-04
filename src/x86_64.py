@@ -564,6 +564,12 @@ class Assembler:
         self.emit(0xFF)
         self._modrm_reg(2, reg)
 
+    def call_mem(self, m: Mem):
+        x, b = self._mem_xb(m)
+        self._rex(w=0, x=x, b=b)
+        self.emit(0xFF)
+        self._modrm_mem(2, m)
+
     def jmp(self, label):
         self.emit(0xE9)
         patch_pos = len(self.buf)

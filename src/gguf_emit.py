@@ -119,6 +119,11 @@ def alloc_gguf_state(st):
     # Per-layer tensor pointers: [MAX_LAYERS][LAYER_SLOTS] of u64
     st.alloc("w_layers", MAX_LAYERS * LAYER_SLOTS * 8, align=64)
 
+    # Tensor quantization types (GGML type u32 stored as u8: 0=F32, 8=Q8_0, 12=Q4_K, 14=Q6_K)
+    st.alloc("wt_token_embd", 8)
+    st.alloc("wt_output", 8)
+    st.alloc("wt_layers", MAX_LAYERS * LAYER_SLOTS, align=64)
+
 
 def emit_gguf_and_decode(a: Assembler, ro):
     """Emit mmap helper, GGUF v3 parser, token decoder, and --tokens CSV parser."""
@@ -249,7 +254,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.push(R13)
     a.push(R14)
     a.push(R15)
-    a.sub_r64_imm(RSP, 160)  # 144B struct stat + scratch
+    a.sub_r64_imm(RSP, 176)  # 144B struct stat + scratch ([rsp+144]=off, [rsp+152]=L, [rsp+160]=ttype)
 
     # openat(AT_FDCWD, path, O_RDONLY, 0)
     a.mov_r64_r64(RSI, RDI)
@@ -426,6 +431,8 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.add_r64_imm(RBX, 4)
     a.lea(RBX, mem(RBX, 0, RCX, 8))   # skip n_dims * u64 dims
     # Now [rbx] = ttype (u32), [rbx+4] = rel_offset (u64)
+    a.mov_r32_mem(RAX, mem(RBX, 0))   # ttype
+    a.mov_mem_r64(mem(RSP, 160), RAX) # save ttype
     a.mov_r64_mem(R10, mem(RBX, 4))   # rel_offset (store +1 so offset 0 is non-zero!)
     a.inc_r64(R10)
     a.add_r64_imm(RBX, 12)            # advance to next tensor info
@@ -479,16 +486,19 @@ def emit_gguf_and_decode(a: Assembler, ro):
         a.lea(RCX, rip("w_layers"))
         a.mov_r64_mem(R10, mem(RSP, 144))
         a.mov_mem_r64(mem(RCX, 0, RAX, 8), R10)
+        a.lea(RCX, rip("wt_layers"))
+        a.mov_r64_mem(R10, mem(RSP, 160))
+        a.mov_mem_r8(mem(RCX, 0, RAX, 1), R10)
         a.jmp(".t_next")
         a.label(nxt)
     a.jmp(".t_next")
 
     # Global tensors
     a.label(".t_chk_globals")
-    for lbl, s, sym in [
-        ("tn_embd", "token_embd.weight", "w_token_embd"),
-        ("tn_out_norm", "output_norm.weight", "w_output_norm"),
-        ("tn_output", "output.weight", "w_output"),
+    for lbl, s, sym, tsym in [
+        ("tn_embd", "token_embd.weight", "w_token_embd", "wt_token_embd"),
+        ("tn_out_norm", "output_norm.weight", "w_output_norm", None),
+        ("tn_output", "output.weight", "w_output", "wt_output"),
     ]:
         nxt = a.new_label("tglob_n")
         a.mov_r64_r64(RDI, R13)
@@ -500,6 +510,9 @@ def emit_gguf_and_decode(a: Assembler, ro):
         a.jz(nxt)
         a.mov_r64_mem(R10, mem(RSP, 144))
         a.mov_mem_r64(rip(sym), R10)
+        if tsym is not None:
+            a.mov_r64_mem(R10, mem(RSP, 160))
+            a.mov_mem_r64(rip(tsym), R10)
         a.jmp(".t_next")
         a.label(nxt)
 
@@ -531,12 +544,14 @@ def emit_gguf_and_decode(a: Assembler, ro):
     fixup_ptr("w_output_norm")
     fixup_ptr("w_output")
 
-    # Tied embeddings fallback: if w_output == 0, w_output = w_token_embd
+    # Tied embeddings fallback: if w_output == 0, w_output = w_token_embd (and wt_output = wt_token_embd)
     a.mov_r64_mem(RAX, rip("w_output"))
     a.test_r64_r64(RAX, RAX)
     a.jnz(".t_has_out")
     a.mov_r64_mem(RAX, rip("w_token_embd"))
     a.mov_mem_r64(rip("w_output"), RAX)
+    a.mov_r64_mem(RAX, rip("wt_token_embd"))
+    a.mov_mem_r64(rip("wt_output"), RAX)
     a.label(".t_has_out")
 
     # Fixup w_layers[0 .. MAX_LAYERS*LAYER_SLOTS-1]
@@ -555,7 +570,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
     a.jnz(".t_fix_layers")
 
     a.xor_r32_r32(RAX, RAX)  # return 0
-    a.add_r64_imm(RSP, 160)
+    a.add_r64_imm(RSP, 176)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)
@@ -565,7 +580,7 @@ def emit_gguf_and_decode(a: Assembler, ro):
 
     a.label(".gguf_err")
     a.mov_r64_imm32(RAX, -1)
-    a.add_r64_imm(RSP, 160)
+    a.add_r64_imm(RSP, 176)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)
