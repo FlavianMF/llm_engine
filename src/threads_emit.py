@@ -24,6 +24,7 @@ OP_GATE_UP_SWIGLU = 2
 OP_ATTN = 3
 OP_MOE_GATE_UP = 4
 OP_MOE_DOWN = 5
+OP_MOE_PREFILL_BATCH = 6
 
 
 def alloc_thread_state(st):
@@ -47,6 +48,8 @@ def alloc_thread_state(st):
     # Cache line 2 (64B): completion counter & sleeper count (no false sharing with tp_gen)
     st.alloc("tp_done", 4, align=64)
     st.alloc("tp_sleeping", 4, align=4)
+    # Cache line 3 (64B): dynamic work-stealing atomic row cursor (for hybrid P+E cores)
+    st.alloc("tp_next_row", 4, align=64)
 
 
 def emit_thread_pool(a: Assembler, moe_only: bool = False):
@@ -141,19 +144,41 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
     a.mov_r64_r64(R12, RDI)  # tid
 
     if moe_only:
-        a.mov_r64_r64(RDI, R12)
-        a.mov_r64_mem(RSI, rip("tp_out_dim"))
-        a.call("fn_slice_bounds")  # r9=start, rax=end
-        a.cmp_r64_r64(R9, RAX)
+        # Dynamic lock-xadd work-stealing: balances hybrid P-cores vs E-cores & page-fault stalls
+        a.cmp_mem64_imm(rip("tp_op"), OP_MOE_PREFILL_BATCH)
+        a.je(".rwo_moe_pf_loop")
+        a.mov_r32_imm32(R13, 32)  # chunk = 32 rows for Gate+Up
+        a.cmp_mem64_imm(rip("tp_op"), OP_MOE_DOWN)
+        a.jne(".rwo_moe_loop")
+        a.mov_r32_imm32(R13, 64)  # chunk = 64 rows for Down
+        a.label(".rwo_moe_loop")
+        a.mov_r32_r32(RAX, R13)
+        a.lock_xadd_mem32_r32(rip("tp_next_row"), RAX)  # RAX = chunk_start
+        a.mov_r64_mem(R14, rip("tp_out_dim"))
+        a.cmp_r64_r64(RAX, R14)
         a.jae(".rwo_done")
-        a.mov_r64_r64(RDI, R9)
-        a.mov_r64_r64(RSI, RAX)
+        a.lea(RSI, mem(RAX, 0, R13, 1))
+        a.cmp_r64_r64(RSI, R14)
+        a.jbe(".rwo_moe_go")
+        a.mov_r64_r64(RSI, R14)
+        a.label(".rwo_moe_go")
+        a.mov_r64_r64(RDI, RAX)
         a.cmp_mem64_imm(rip("tp_op"), OP_MOE_DOWN)
         a.je(".rwo_moe_dn")
         a.call("fn_moe_cpu_gate_up_slice")
-        a.jmp(".rwo_done")
+        a.jmp(".rwo_moe_loop")
         a.label(".rwo_moe_dn")
         a.call("fn_moe_cpu_down_slice")
+        a.jmp(".rwo_moe_loop")
+
+        a.label(".rwo_moe_pf_loop")
+        a.mov_r32_imm32(RAX, 1)
+        a.lock_xadd_mem32_r32(rip("tp_next_row"), RAX)  # RAX = active expert index
+        a.cmp_r64_mem(RAX, rip("tp_out_dim"))
+        a.jae(".rwo_done")
+        a.mov_r64_r64(RDI, RAX)
+        a.call("fn_moe_cpu_prefill_expert")
+        a.jmp(".rwo_moe_pf_loop")
     else:
         a.mov_r64_mem(RAX, rip("tp_op"))
         a.cmp_r32_imm(RAX, OP_QKV)
@@ -314,8 +339,8 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
     a.label(".w_loop")
     a.lea(R14, mem(R13, 1))          # next_gen = last_gen + 1
 
-    # Adaptive spin: ~3000 pause iterations
-    a.mov_r32_imm32(RCX, SPIN_ITERS)
+    # Adaptive spin: stay awake across GPU pre-MoE gap when moe_only=True
+    a.mov_r32_imm32(RCX, 40000 if moe_only else SPIN_ITERS)
     a.label(".w_spin")
     a.mov_r32_mem(RAX, rip("tp_gen"))
     a.cmp_r32_r32(RAX, R14)
@@ -416,6 +441,7 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
     # fn_pool_barrier_run(): publishes tp_gen, wakes sleepers, runs tid=0, waits for tp_done
     # =========================================================================
     a.label("fn_pool_barrier_run")
+    a.mov_mem32_imm32(rip("tp_next_row"), 0)
     a.mov_r32_mem(RAX, rip("tp_n_threads"))
     a.cmp_r32_imm(RAX, 1)
     a.ja(".pbr_par")
@@ -461,6 +487,11 @@ def emit_thread_pool(a: Assembler, moe_only: bool = False):
 
         a.label("fn_dispatch_moe_down")
         a.mov_mem64_imm32(rip("tp_op"), OP_MOE_DOWN)
+        a.mov_mem_r64(rip("tp_out_dim"), RDI)
+        a.jmp("fn_pool_barrier_run")
+
+        a.label("fn_dispatch_moe_prefill_batch")
+        a.mov_mem64_imm32(rip("tp_op"), OP_MOE_PREFILL_BATCH)
         a.mov_mem_r64(rip("tp_out_dim"), RDI)
         a.jmp("fn_pool_barrier_run")
         return

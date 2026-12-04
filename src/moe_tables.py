@@ -93,3 +93,13 @@ def sign8_xor_lut_bytes() -> bytes:
             val = 0x80000000 if (m & (1 << bit)) else 0
             struct.pack_into("<I", out, m * 32 + bit * 4, val)
     return bytes(out)
+
+
+def sign8_i16_lut_bytes() -> bytes:
+    """256 x 8 int16 (+1 / -1) LUT (4 KiB) for AVX2 vpsignw IQ3_S sign application."""
+    out = bytearray(256 * 16)
+    for m in range(256):
+        for bit in range(8):
+            val = -1 if (m & (1 << bit)) else 1
+            struct.pack_into("<h", out, m * 16 + bit * 2, val)
+    return bytes(out)

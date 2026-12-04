@@ -25,6 +25,8 @@ from moe_tables import iq3s_grid_bytes, kvalues_iq4nl_bytes
 NON_EXPERT_SLOTS = SLOT_FFN_GATE_EXPS  # 25
 # Live free-VRAM headroom required after placing each expert layer (512 MiB DWM headroom)
 VRAM_LIVE_FREE_FLOOR_BYTES = 512 * 1024 * 1024
+SYS_MADVISE = 28
+MADV_PAGEOUT = 21
 
 
 def alloc_hybrid_state(st):
@@ -76,13 +78,21 @@ def alloc_hybrid_state(st):
     st.alloc("d_topk_ids", 8)
     st.alloc("d_topk_w", 8)
 
-    # Pinned host staging buffer (32 KiB via cuMemHostAlloc) for zero-overhead GPU<->CPU handoff
+    # Pinned host staging buffer (64 KiB via cuMemHostAlloc) for zero-overhead GPU<->CPU handoff
     st.alloc("h_staging", 8)
     st.alloc("h_xb", 8)
     st.alloc("h_topk_ids", 8)
     st.alloc("h_topk_w", 8)
     st.alloc("h_moe_out", 8)
     st.alloc("h_exp_hidden", 8)
+    st.alloc("h_next_tok", 8)
+    st.alloc("h_tok_pos", 8)
+
+    # CUDA Graph handles for Slice 2 GPU-resident segments
+    st.alloc("cu_graph_prefix", 8)
+    st.alloc("cu_graph_last_logits", 8)
+    st.alloc("cu_graph_shexp", MAX_LAYERS * 8, align=64)
+    st.alloc("cu_graph_step", MAX_LAYERS * 8, align=64)
 
     # Extra PTX kernel function handles for Stage 2B
     st.alloc("kf_split_qg_rope_kv", 8)
@@ -97,6 +107,15 @@ def alloc_hybrid_state(st):
     st.alloc("kf_moe_exp_gus_iq3_s", 8)
     st.alloc("kf_moe_exp_down_iq4_xs", 8)
     st.alloc("kf_moe_exp_down_q6_k", 8)
+
+    # Optional per-phase profiling accumulators (ns)
+    st.alloc("prof_gpu_prefix_ns", 8)
+    st.alloc("prof_gpu_pre_moe_ns", 8)
+    st.alloc("prof_cpu_gu_ns", 8)
+    st.alloc("prof_cpu_dn_iq4_ns", 8)
+    st.alloc("prof_cpu_dn_q6k_ns", 8)
+    st.alloc("prof_gpu_tail_ns", 8)
+    st.alloc("prof_tmp_t0", 8)
 
 
 def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_names: list):
@@ -120,6 +139,12 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     ro.add_cstr("str_hp_7", " cpu_exp_layers=")
     ro.add_cstr("str_hp_8", " vram_alloc_mib=")
     ro.add_cstr("str_hp_9", " vram_ceil_mib=")
+    ro.add_cstr("str_pr_1", "PROFILE gpu_prefix_ms=")
+    ro.add_cstr("str_pr_2", " gpu_pre_moe_ms=")
+    ro.add_cstr("str_pr_3", " cpu_gu_ms=")
+    ro.add_cstr("str_pr_4", " cpu_dn_iq4_ms=")
+    ro.add_cstr("str_pr_5", " cpu_dn_q6k_ms=")
+    ro.add_cstr("str_pr_6", " gpu_tail_ms=")
 
     # =========================================================================
     # fn_print_hybrid_plan() -> writes placement summary to stderr
@@ -159,6 +184,58 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.call("sys_write")
     a.add_r64_imm(RSP, 256)
     a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_print_hybrid_profile() -> writes per-phase timing breakdown to stderr
+    # =========================================================================
+    a.label("fn_print_hybrid_profile")
+    a.push(RBX)
+    a.sub_r64_imm(RSP, 256)
+    a.mov_r64_r64(RBX, RSP)
+    a.mov_r64_r64(RDI, RBX)
+    for lbl, sym in [
+        ("str_pr_1", "prof_gpu_prefix_ns"),
+        ("str_pr_2", "prof_gpu_pre_moe_ns"),
+        ("str_pr_3", "prof_cpu_gu_ns"),
+        ("str_pr_4", "prof_cpu_dn_iq4_ns"),
+        ("str_pr_5", "prof_cpu_dn_q6k_ns"),
+        ("str_pr_6", "prof_gpu_tail_ns"),
+    ]:
+        a.lea(RSI, rip(lbl))
+        a.call("fn_append_cstr")
+        a.mov_r64_r64(RDI, RAX)
+        a.mov_r64_mem(RSI, rip(sym))
+        a.call("fn_append_ms")
+        a.mov_r64_r64(RDI, RAX)
+    a.mov_mem8_imm8(mem(RAX), ord("\n"))
+    a.inc_r64(RAX)
+    a.mov_r64_r64(RDX, RAX)
+    a.sub_r64_r64(RDX, RBX)
+    a.mov_r32_imm32(RDI, 2)
+    a.mov_r64_r64(RSI, RBX)
+    a.call("sys_write")
+    a.add_r64_imm(RSP, 256)
+    a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_madvise_pageout(rdi=host_ptr, rsi=byte_len)
+    # Reclaims GPU-uploaded file pages from Linux page cache so DDR5 cold experts fit!
+    # =========================================================================
+    a.label("fn_madvise_pageout")
+    a.lea(RCX, mem(RDI, 0, RSI, 1))
+    a.and_r64_imm(RCX, -4096)          # end_pg = (ptr + len) & ~4095
+    a.add_r64_imm(RDI, 4095)
+    a.and_r64_imm(RDI, -4096)          # start_pg = (ptr + 4095) & ~4095
+    a.cmp_r64_r64(RCX, RDI)
+    a.jbe(".mpo_done")
+    a.mov_r64_r64(RSI, RCX)
+    a.sub_r64_r64(RSI, RDI)
+    a.mov_r32_imm32(RDX, MADV_PAGEOUT)
+    a.mov_r32_imm32(RAX, SYS_MADVISE)
+    a.syscall()
+    a.label(".mpo_done")
     a.ret()
 
     # =========================================================================
@@ -292,6 +369,9 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
         a.mov_r64_r64(RDI, R15)
         a.mov_r64_mem(RSI, rip(wsym))
         a.call("fn_gpu_htod")
+        a.mov_r64_mem(RDI, rip(wsym))
+        a.mov_r64_mem(RSI, rip(ssym))
+        a.call("fn_madvise_pageout")
         a.mov_r64_mem(RAX, rip(ssym))
         a.add_r64_imm(RAX, 255)
         a.and_r64_imm(RAX, -256)
@@ -319,6 +399,11 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.lea(R8, rip("w_layers"))
     a.mov_r64_mem(RSI, mem(R8, 0, RBP, 8))
     a.call("fn_gpu_htod")
+    a.lea(R8, rip("w_layers"))
+    a.mov_r64_mem(RDI, mem(R8, 0, RBP, 8))
+    a.lea(R8, rip("ws_layers"))
+    a.mov_r64_mem(RSI, mem(R8, 0, RBP, 8))
+    a.call("fn_madvise_pageout")
     a.lea(R8, rip("ws_layers"))
     a.mov_r64_mem(RAX, mem(R8, 0, RBP, 8))
     a.add_r64_imm(RAX, 255)
@@ -592,6 +677,43 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.mov_mem_r64(rip("h_moe_out"), RCX)
     a.lea(RCX, mem(RAX, 16512))
     a.mov_mem_r64(rip("h_exp_hidden"), RCX)
+    a.lea(RCX, mem(RAX, 33024))
+    a.mov_mem_r64(rip("mc_xb_q15"), RCX)
+    a.lea(RCX, mem(RAX, 37120))
+    a.mov_mem_r64(rip("mc_xb_scales"), RCX)
+    a.lea(RCX, mem(RAX, 37376))
+    a.mov_mem_r64(rip("mc_hidden_q15"), RCX)
+    a.lea(RCX, mem(RAX, 45568))
+    a.mov_mem_r64(rip("mc_hidden_scales"), RCX)
+    a.lea(RCX, mem(RAX, 46080))
+    a.mov_mem_r64(rip("h_next_tok"), RCX)
+    a.lea(RCX, mem(RAX, 46144))
+    a.mov_mem_r64(rip("h_tok_pos"), RCX)
+
+    # 11b. Allocate 8 MiB host RAM arena for Slice 3 batched expert-grouped prefill (zero VRAM)
+    a.mov_r32_imm32(RDI, 8 * 1024 * 1024)
+    a.call("fn_mmap_anon")
+    pf_bufs = [
+        ("pf_x", 512 * 1024),
+        ("pf_xb", 512 * 1024),
+        ("pf_shexp", 512 * 1024),
+        ("pf_moe_out", 512 * 1024),
+        ("pf_ids", 4096),
+        ("pf_w", 4096),
+        ("pf_xb_q15", 256 * 1024),
+        ("pf_xb_scales", 16384),
+        ("pf_hidden", 1024 * 1024),
+        ("pf_hid_q15", 512 * 1024),
+        ("pf_hid_scales", 32768),
+        ("pf_down_pair", 4 * 1024 * 1024),
+        ("pf_exp_cnt", 4096),
+        ("pf_exp_off", 4096),
+        ("pf_active_exps", 4096),
+        ("pf_pairs", 4096),
+    ]
+    for sym, sz in pf_bufs:
+        a.mov_mem_r64(rip(sym), RAX)
+        a.add_r64_imm(RAX, sz)
 
     # 12. Deterministic VRAM-vs-DDR5 Routed Expert Placement Planner
     # Before placing each layer's routed experts in VRAM, query live cuMemGetInfo_v2
@@ -651,6 +773,11 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
         a.lea(R8, rip("ws_layers"))
         a.mov_r64_mem(RDX, mem(R8, eslot * 8, RBP, 8))
         a.call("fn_gpu_htod")
+        a.lea(R8, rip("w_layers"))
+        a.mov_r64_mem(RDI, mem(R8, eslot * 8, RBP, 8))
+        a.lea(R8, rip("ws_layers"))
+        a.mov_r64_mem(RSI, mem(R8, eslot * 8, RBP, 8))
+        a.call("fn_madvise_pageout")
         a.lea(R8, rip("ws_layers"))
         a.mov_r64_mem(RAX, mem(R8, eslot * 8, RBP, 8))
         a.add_r64_imm(RAX, 255)
@@ -675,8 +802,9 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.mov_mem_r64(rip("n_gpu_exp_layers"), R13)
     a.mov_mem_r64(rip("n_cpu_exp_layers"), R14)
 
-    # 13. Create non-blocking CUDA stream & update live VRAM metric
+    # 13. Create non-blocking CUDA stream, capture CUDA Graphs, & update live VRAM metric
     a.call("fn_gpu_stream_create")
+    a.call("fn_hybrid_capture_graphs")
     a.call("fn_cuda_update_vram_mib")
 
     a.add_r64_imm(RSP, 72)
@@ -689,8 +817,23 @@ def emit_hybrid_planner_and_init(a: Assembler, ro, ptx_module_text: str, kernel_
     a.ret()
 
 
-def emit_hybrid_forward_pass(a: Assembler):
+def emit_hybrid_forward_pass(a: Assembler, profile: bool = False):
     """Emit Slice 3: Zero-copy Hybrid Split MoE forward pass (GPU GDN/Attn/Hot-Exps + DDR5 AVX2 Cold-Exps)."""
+
+    def _prof_start():
+        if not profile:
+            return
+        a.call("fn_now_ns")
+        a.mov_mem_r64(rip("prof_tmp_t0"), RAX)
+
+    def _prof_add(sym):
+        if not profile:
+            return
+        a.call("fn_now_ns")
+        a.mov_r64_mem(RCX, rip("prof_tmp_t0"))
+        a.sub_r64_r64(RAX, RCX)
+        a.add_r64_mem(RAX, rip(sym))
+        a.mov_mem_r64(rip(sym), RAX)
 
     # --- Helper: fn_h_matvec_q8_0(rdi=W, rsi=x, rdx=y, rcx=in_dim, r8=out_dim) ---
     a.label("fn_h_matvec_q8_0")
@@ -786,76 +929,43 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.ret()
 
     # =========================================================================
-    # fn_forward_token_hybrid(rdi=tok_id, rsi=pos, rdx=compute_logits) -> rax (next_tok)
+    # fn_h_rec_pre_moe(rdi=L, rsi=emit_dtoh)
+    # Records layer L pre-MoE GPU kernels (attn_norm + GDN/FullAttn + add_rmsnorm + router)
+    # and optionally 3 pinned DtoHAsync copies (h_xb, h_topk_ids, h_topk_w).
     # =========================================================================
-    a.label("fn_forward_token_hybrid")
+    a.label("fn_h_rec_pre_moe")
     a.push(RBX)
     a.push(RBP)
     a.push(R12)
     a.push(R13)
     a.push(R14)
     a.push(R15)
-    a.sub_r64_imm(RSP, 24)  # [rsp+8]=compute_logits, RSP%16==0
-    a.mov_mem_r64(mem(RSP, 8), RDX)
+    a.sub_r64_imm(RSP, 24)  # [rsp+0]=emit_dtoh, RSP%16==0
+    a.mov_r64_r64(R12, RDI)
+    a.mov_mem_r64(mem(RSP, 0), RSI)
 
-    # 1. Pack [tok_id, pos] -> d_tok_pos async
-    a.lea(R8, rip("host_tok_pos"))
-    a.mov_mem_r32(mem(R8, 0), RDI)
-    a.mov_mem_r32(mem(R8, 4), RSI)
-    a.mov_r64_mem(RDI, rip("d_tok_pos"))
-    a.mov_r64_r64(RSI, R8)
-    a.mov_r32_imm32(RDX, 8)
-    a.call("fn_gpu_htod_async")
-
-    # 2. Embed token -> d_x (Q8_0)
-    a.lea(R10, rip("k_args"))
-    a.mov_r64_mem(RAX, rip("d_token_embd")); a.mov_mem_r64(mem(R10, 0), RAX)
-    a.mov_r64_mem(RAX, rip("d_x"));          a.mov_mem_r64(mem(R10, 8), RAX)
-    a.mov_r64_mem(RAX, rip("d_tok_pos"));    a.mov_mem_r64(mem(R10, 16), RAX)
-    a.mov_r64_mem(RAX, rip("m_d_model"));    a.mov_mem_r64(mem(R10, 24), RAX)
-    a.lea(RSI, mem(RAX, 255))
-    a.shr_r64_imm(RSI, 8)
-    a.mov_r64_mem(RDI, rip("kf_embed_q8_0"))
-    a.mov_r32_imm32(RDX, 1)
-    a.mov_r32_imm32(RCX, 256)
-    a.xor_r32_r32(R8, R8)
-    a.lea(R9, rip("k_ptrs"))
-    a.call("fn_gpu_launch")
-
-    # 3. Layer loop L = 0 .. m_n_layers - 1
-    a.xor_r32_r32(R12, R12)  # L = 0
-    a.label(".hfwd_layer")
-    a.cmp_r64_mem(R12, rip("m_n_layers"))
-    a.jae(".hfwd_layers_done")
-
-    # R13 = &d_layers[L * LAYER_SLOTS], R14 = &w_layers[L * LAYER_SLOTS], RBP = &wt_layers[L * LAYER_SLOTS]
     a.imul_r64_r64_imm(RAX, R12, LAYER_SLOTS)
-    a.lea(RBP, rip("wt_layers"))
-    a.add_r64_r64(RBP, RAX)
     a.shl_r64_imm(RAX, 3)
     a.lea(R13, rip("d_layers"))
     a.add_r64_r64(R13, RAX)
-    a.lea(R14, rip("w_layers"))
-    a.add_r64_r64(R14, RAX)
 
-    # 3a. Pre-attention RMSNorm: d_xb = rmsnorm(d_x, attn_norm)
+    # Pre-attention RMSNorm
     a.mov_r64_mem(RDI, rip("d_xb"))
     a.mov_r64_mem(RSI, rip("d_x"))
     a.mov_r64_mem(RDX, mem(R13, SLOT_ATTN_NORM * 8))
     a.mov_r64_mem(RCX, rip("m_d_model"))
     a.call("fn_h_rmsnorm")
 
-    # 3b. Check layer_is_recr[L]
+    # Check layer_is_recr[L]
     a.lea(R8, rip("layer_is_recr"))
     a.movzx_r64_mem8(RAX, mem(R8, 0, R12, 1))
     a.test_r32_r32(RAX, RAX)
-    a.jz(".hfwd_full_attn")
+    a.jz(".hrec_full_attn")
 
     # --- Gated DeltaNet (SSM) layer ---
     a.lea(R8, rip("layer_sub_idx"))
-    a.movzx_r64_mem8(R15, mem(R8, 0, R12, 1))  # recr_idx
+    a.movzx_r64_mem8(R15, mem(R8, 0, R12, 1))
 
-    # QKV_mixed = attn_qkv @ d_xb (2048 -> 8192)
     a.mov_r64_mem(RDI, mem(R13, SLOT_ATTN_QKV * 8))
     a.mov_r64_mem(RSI, rip("d_xb"))
     a.mov_r64_mem(RDX, rip("d_qkv_mixed"))
@@ -863,7 +973,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(R8, rip("m_conv_channels"))
     a.call("fn_h_matvec_q8_0")
 
-    # z = attn_gate @ d_xb (2048 -> 4096)
     a.mov_r64_mem(RDI, mem(R13, SLOT_ATTN_GATE * 8))
     a.mov_r64_mem(RSI, rip("d_xb"))
     a.mov_r64_mem(RDX, rip("d_z"))
@@ -871,7 +980,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(R8, rip("m_ssm_inner_size"))
     a.call("fn_h_matvec_q8_0")
 
-    # gdn_conv1d_silu
     a.mov_r64_mem(RBX, rip("conv_state_stride"))
     a.imul_r64_r64(RBX, R15)
     a.add_r64_mem(RBX, rip("d_conv_state"))
@@ -893,7 +1001,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # gdn_qk_l2norm (Grid=32, Block=128)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_gdn_q"));   a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_gdn_k"));   a.mov_mem_r64(mem(R10, 8), RAX)
@@ -906,7 +1013,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # gdn_gate_beta (Grid=32, Block=256)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, mem(R13, SLOT_SSM_ALPHA * 8));   a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, mem(R13, SLOT_SSM_BETA * 8));    a.mov_mem_r64(mem(R10, 8), RAX)
@@ -924,7 +1030,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # gdn_recurrence (Grid=32, Block=128)
     a.mov_r64_mem(RBX, rip("ssm_state_stride"))
     a.imul_r64_r64(RBX, R15)
     a.add_r64_mem(RBX, rip("d_ssm_state"))
@@ -946,7 +1051,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # gdn_norm_gated (Grid=32, Block=128)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_gdn_out"));              a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, mem(R13, SLOT_SSM_NORM * 8));   a.mov_mem_r64(mem(R10, 8), RAX)
@@ -960,21 +1064,19 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # ssm_out @ d_gdn_out -> d_xb2 (4096 -> 2048)
     a.mov_r64_mem(RDI, mem(R13, SLOT_SSM_OUT * 8))
     a.mov_r64_mem(RSI, rip("d_gdn_out"))
     a.mov_r64_mem(RDX, rip("d_xb2"))
     a.mov_r64_mem(RCX, rip("m_ssm_inner_size"))
     a.mov_r64_mem(R8, rip("m_d_model"))
     a.call("fn_h_matvec_q8_0")
-    a.jmp(".hfwd_post_attn")
+    a.jmp(".hrec_post_attn")
 
-    # --- Full Attention layer (Gated Q + Partial RoPE + GQA hd=256) ---
-    a.label(".hfwd_full_attn")
+    # --- Full Attention layer ---
+    a.label(".hrec_full_attn")
     a.lea(R8, rip("layer_sub_idx"))
-    a.movzx_r64_mem8(R15, mem(R8, 0, R12, 1))  # full_attn_idx
+    a.movzx_r64_mem8(R15, mem(R8, 0, R12, 1))
 
-    # Q (gated: 2 * m_q_dim = 8192), K (512), V (512)
     a.mov_r64_mem(RDI, mem(R13, SLOT_ATTN_Q * 8))
     a.mov_r64_mem(RSI, rip("d_xb"))
     a.mov_r64_mem(RDX, rip("d_q"))
@@ -997,14 +1099,12 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(R8, rip("m_kv_dim"))
     a.call("fn_h_matvec_q8_0")
 
-    # layer_kc = d_kv_cache + full_attn_idx * kv_layer_stride; layer_vc = layer_kc + kv_kv_stride
     a.mov_r64_mem(RBX, rip("kv_layer_stride"))
     a.imul_r64_r64(RBX, R15)
     a.add_r64_mem(RBX, rip("d_kv_cache"))
     a.mov_r64_r64(R15, RBX)
     a.add_r64_mem(R15, rip("kv_kv_stride"))
 
-    # split_qg_qknorm_rope_kv (18 args, Grid=n_heads+n_kv_heads, Block=256)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_q"));                      a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_k"));                      a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1024,7 +1124,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(RAX, rip("kv_pos_stride"));            a.mov_mem_r64(mem(R10, 120), RAX)
     a.mov_r64_mem(RAX, rip("kv_head_stride"));           a.mov_mem_r64(mem(R10, 128), RAX)
     a.mov_r64_mem(RAX, rip("m_rms_eps"));                a.mov_mem_r64(mem(R10, 136), RAX)
-
     a.mov_r64_mem(RSI, rip("m_n_heads"))
     a.add_r64_mem(RSI, rip("m_n_kv_heads"))
     a.mov_r64_mem(RDI, rip("kf_split_qg_rope_kv"))
@@ -1034,7 +1133,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # gqa_attention_fp16_hd256_gated (Grid=n_heads, Block=256)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_q_split"));      a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_q_gate"));       a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1054,7 +1152,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # attn_output @ d_attn_out -> d_xb2 (4096 -> 2048)
     a.mov_r64_mem(RDI, mem(R13, SLOT_ATTN_OUTPUT * 8))
     a.mov_r64_mem(RSI, rip("d_attn_out"))
     a.mov_r64_mem(RDX, rip("d_xb2"))
@@ -1062,8 +1159,8 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(R8, rip("m_d_model"))
     a.call("fn_h_matvec_q8_0")
 
-    # 3c. Post-attention residual add + RMSNorm: d_x += d_xb2; d_xb = rmsnorm(d_x, post_attention_norm)
-    a.label(".hfwd_post_attn")
+    # Post-attention residual add + RMSNorm + Router
+    a.label(".hrec_post_attn")
     a.mov_r64_mem(RDI, rip("d_xb"))
     a.mov_r64_mem(RSI, rip("d_x"))
     a.mov_r64_mem(RDX, rip("d_xb2"))
@@ -1071,7 +1168,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(R8, rip("m_d_model"))
     a.call("fn_h_add_rmsnorm")
 
-    # 3d. MoE Router + Top-K selection (GPU: Grid=1, Block=256)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_GATE_INP * 8)); a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_xb"));                     a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1088,13 +1184,54 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # 3e. Branch: VRAM-resident routed experts vs DDR5 AVX2 CPU routed experts!
-    a.lea(R8, rip("layer_exp_on_gpu"))
-    a.movzx_r64_mem8(RAX, mem(R8, 0, R12, 1))
-    a.test_r32_r32(RAX, RAX)
-    a.jz(".hfwd_moe_cpu")
+    # Optional 3 pinned DtoHAsync copies for CPU-resident MoE layers
+    a.cmp_mem64_imm(mem(RSP, 0), 0)
+    a.je(".hrec_pre_done")
 
-    # --- GPU-resident routed experts ---
+    a.mov_r64_mem(RDI, rip("h_xb"))
+    a.mov_r64_mem(RSI, rip("d_xb"))
+    a.mov_r64_mem(RDX, rip("m_d_model"))
+    a.shl_r64_imm(RDX, 2)
+    a.call("fn_gpu_dtoh_async")
+
+    a.mov_r64_mem(RDI, rip("h_topk_ids"))
+    a.mov_r64_mem(RSI, rip("d_topk_ids"))
+    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RDX, 2)
+    a.call("fn_gpu_dtoh_async")
+
+    a.mov_r64_mem(RDI, rip("h_topk_w"))
+    a.mov_r64_mem(RSI, rip("d_topk_w"))
+    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RDX, 2)
+    a.call("fn_gpu_dtoh_async")
+
+    a.label(".hrec_pre_done")
+    a.add_r64_imm(RSP, 24)
+    a.pop(R15)
+    a.pop(R14)
+    a.pop(R13)
+    a.pop(R12)
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_h_rec_gpu_moe_and_combine(rdi=L)
+    # Records GPU-resident routed experts + shared expert + combine for layer L.
+    # =========================================================================
+    a.label("fn_h_rec_gpu_moe_and_combine")
+    a.push(RBP)
+    a.push(R12)
+    a.push(R13)  # RSP%16==0
+    a.mov_r64_r64(R12, RDI)
+    a.imul_r64_r64_imm(RAX, R12, LAYER_SLOTS)
+    a.lea(RBP, rip("wt_layers"))
+    a.add_r64_r64(RBP, RAX)
+    a.shl_r64_imm(RAX, 3)
+    a.lea(R13, rip("d_layers"))
+    a.add_r64_r64(R13, RAX)
+
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_GATE_EXPS * 8)); a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_UP_EXPS * 8));   a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1105,7 +1242,7 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(RAX, rip("m_d_model"));                 a.mov_mem_r64(mem(R10, 48), RAX)
     a.mov_r64_mem(RAX, rip("m_d_ff_exp"));                a.mov_mem_r64(mem(R10, 56), RAX)
     a.lea(RSI, mem(RAX, 3))
-    a.shr_r64_imm(RSI, 2)  # d_ff_exp / 4
+    a.shr_r64_imm(RSI, 2)
     a.mov_r64_mem(RDX, rip("m_n_experts_used"))
     a.mov_r64_mem(RDI, rip("kf_moe_exp_gus_iq3_s"))
     a.mov_r32_imm32(RCX, 128)
@@ -1113,9 +1250,8 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # GPU Down-Accum (IQ4_XS or Q6_K)
     a.cmp_mem8_imm(mem(RBP, SLOT_FFN_DOWN_EXPS), 14)
-    a.je(".hfwd_gpu_dn_q6k")
+    a.je(".hrec_gpu_dn_q6k")
 
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(mem(R10, 0), RAX)
@@ -1136,9 +1272,9 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.xor_r32_r32(R8, R8)
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
-    a.jmp(".hfwd_gpu_shexp")
+    a.jmp(".hrec_gpu_shexp")
 
-    a.label(".hfwd_gpu_dn_q6k")
+    a.label(".hrec_gpu_dn_q6k")
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_exp_hidden"));              a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1158,87 +1294,10 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    a.label(".hfwd_gpu_shexp")
-    a.mov_r64_r64(RDI, R13)
-    a.call("fn_h_shexp_launch")
-    a.jmp(".hfwd_shexp_combine")
-
-    # --- DDR5 AVX2 CPU cold experts (with GPU Shared Expert OVERLAP!) ---
-    a.label(".hfwd_moe_cpu")
-    # 1. Async DtoH pinned: d_xb (d_model*4 = 8 KiB) + d_topk_ids (32B) + d_topk_w (32B)
-    a.mov_r64_mem(RDI, rip("h_xb"))
-    a.mov_r64_mem(RSI, rip("d_xb"))
-    a.mov_r64_mem(RDX, rip("m_d_model"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_dtoh_async")
-
-    a.mov_r64_mem(RDI, rip("h_topk_ids"))
-    a.mov_r64_mem(RSI, rip("d_topk_ids"))
-    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_dtoh_async")
-
-    a.mov_r64_mem(RDI, rip("h_topk_w"))
-    a.mov_r64_mem(RSI, rip("d_topk_w"))
-    a.mov_r64_mem(RDX, rip("m_n_experts_used"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_dtoh_async")
-
-    a.call("fn_gpu_stream_sync")
-
-    # 2. OVERLAP: launch GPU Shared Expert asynchronously while CPU threads run cold experts!
+    a.label(".hrec_gpu_shexp")
     a.mov_r64_r64(RDI, R13)
     a.call("fn_h_shexp_launch")
 
-    # 3. Populate CPU MoE descriptors from zero-copy host mmap pointers in R14 (w_layers[L])
-    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_GATE_EXPS * 8)); a.mov_mem_r64(rip("mc_w_gate"), RAX)
-    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_UP_EXPS * 8));   a.mov_mem_r64(rip("mc_w_up"), RAX)
-    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(rip("mc_w_down"), RAX)
-    a.movzx_r64_mem8(RAX, mem(RBP, SLOT_FFN_DOWN_EXPS));  a.mov_mem_r64(rip("mc_down_ttype"), RAX)
-
-    # gate_row_bytes = (d_model / 256) * 110; gate_exp_bytes = gate_row_bytes * d_ff_exp
-    a.mov_r64_mem(RAX, rip("m_d_model"))
-    a.shr_r64_imm(RAX, 8)
-    a.imul_r64_r64_imm(RAX, RAX, 110)
-    a.mov_mem_r64(rip("mc_gate_row_bytes"), RAX)
-    a.imul_r64_r64(RAX, RAX) if False else None
-    a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
-    a.imul_r64_r64(RAX, RCX)
-    a.mov_mem_r64(rip("mc_gate_exp_bytes"), RAX)
-
-    # down_row_bytes = (d_ff_exp / 256) * (210 if Q6_K else 136); down_exp_bytes = down_row_bytes * d_model
-    a.mov_r64_mem(RAX, rip("m_d_ff_exp"))
-    a.shr_r64_imm(RAX, 8)
-    a.cmp_mem64_imm(rip("mc_down_ttype"), 14)
-    a.je(".hfwd_cpu_q6_sz")
-    a.imul_r64_r64_imm(RAX, RAX, 136)
-    a.jmp(".hfwd_cpu_dn_sz")
-    a.label(".hfwd_cpu_q6_sz")
-    a.imul_r64_r64_imm(RAX, RAX, 210)
-    a.label(".hfwd_cpu_dn_sz")
-    a.mov_mem_r64(rip("mc_down_row_bytes"), RAX)
-    a.mov_r64_mem(RCX, rip("m_d_model"))
-    a.imul_r64_r64(RAX, RCX)
-    a.mov_mem_r64(rip("mc_down_exp_bytes"), RAX)
-
-    # 4. Run multi-threaded AVX2 Gate+Up+SwiGLU (topk * d_ff_exp rows) and Down-Accum (d_model rows)
-    a.mov_r64_mem(RDI, rip("m_n_experts_used"))
-    a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
-    a.imul_r64_r64(RDI, RCX)
-    a.call("fn_dispatch_moe_gate_up")
-
-    a.mov_r64_mem(RDI, rip("m_d_model"))
-    a.call("fn_dispatch_moe_down")
-
-    # 5. Async HtoD pinned: h_moe_out (8 KiB) -> d_moe_out
-    a.mov_r64_mem(RDI, rip("d_moe_out"))
-    a.mov_r64_mem(RSI, rip("h_moe_out"))
-    a.mov_r64_mem(RDX, rip("m_d_model"))
-    a.shl_r64_imm(RDX, 2)
-    a.call("fn_gpu_htod_async")
-
-    # 3f. Combine: d_x += d_moe_out + sigmoid(dot(gate_inp_shexp, d_xb)) * d_shexp_out
-    a.label(".hfwd_shexp_combine")
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_x"));                             a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_moe_out"));                       a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1254,14 +1313,52 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    a.inc_r64(R12)
-    a.jmp(".hfwd_layer")
+    a.pop(R13)
+    a.pop(R12)
+    a.pop(RBP)
+    a.ret()
 
-    # 4. Final norm + LM head + GPU argmax (if compute_logits != 0)
-    a.label(".hfwd_layers_done")
-    a.mov_r64_mem(RAX, mem(RSP, 8))
-    a.test_r64_r64(RAX, RAX)
-    a.jz(".hfwd_ret_zero")
+    # =========================================================================
+    # fn_h_rec_post_moe(rdi=L)
+    # Records pinned HtoDAsync(d_moe_out <- h_moe_out) + shexp_gate_add for layer L.
+    # =========================================================================
+    a.label("fn_h_rec_post_moe")
+    a.push(R13)  # RSP%16==0
+    a.imul_r64_r64_imm(RAX, RDI, LAYER_SLOTS)
+    a.shl_r64_imm(RAX, 3)
+    a.lea(R13, rip("d_layers"))
+    a.add_r64_r64(R13, RAX)
+
+    a.mov_r64_mem(RDI, rip("d_moe_out"))
+    a.mov_r64_mem(RSI, rip("h_moe_out"))
+    a.mov_r64_mem(RDX, rip("m_d_model"))
+    a.shl_r64_imm(RDX, 2)
+    a.call("fn_gpu_htod_async")
+
+    a.lea(R10, rip("k_args"))
+    a.mov_r64_mem(RAX, rip("d_x"));                             a.mov_mem_r64(mem(R10, 0), RAX)
+    a.mov_r64_mem(RAX, rip("d_moe_out"));                       a.mov_mem_r64(mem(R10, 8), RAX)
+    a.mov_r64_mem(RAX, rip("d_shexp_out"));                     a.mov_mem_r64(mem(R10, 16), RAX)
+    a.mov_r64_mem(RAX, mem(R13, SLOT_FFN_GATE_INP_SHEXP * 8));  a.mov_mem_r64(mem(R10, 24), RAX)
+    a.mov_r64_mem(RAX, rip("d_xb"));                            a.mov_mem_r64(mem(R10, 32), RAX)
+    a.mov_r64_mem(RAX, rip("m_d_model"));                       a.mov_mem_r64(mem(R10, 40), RAX)
+    a.mov_r64_mem(RDI, rip("kf_shexp_gate_add"))
+    a.mov_r32_imm32(RSI, 1)
+    a.mov_r32_imm32(RDX, 1)
+    a.mov_r32_imm32(RCX, 256)
+    a.xor_r32_r32(R8, R8)
+    a.lea(R9, rip("k_ptrs"))
+    a.call("fn_gpu_launch")
+
+    a.pop(R13)
+    a.ret()
+
+    # =========================================================================
+    # fn_h_rec_tail_logits()
+    # Records final rmsnorm + LM head (Q6_K) + argmax + pinned DtoHAsync(h_next_tok).
+    # =========================================================================
+    a.label("fn_h_rec_tail_logits")
+    a.sub_r64_imm(RSP, 8)  # RSP%16==0
 
     a.mov_r64_mem(RDI, rip("d_xb"))
     a.mov_r64_mem(RSI, rip("d_x"))
@@ -1269,7 +1366,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.mov_r64_mem(RCX, rip("m_d_model"))
     a.call("fn_h_rmsnorm")
 
-    # LM head (Q6_K: 4 rows/CTA)
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_output"));   a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_xb"));       a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1285,7 +1381,6 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # GPU argmax -> d_next_tok
     a.lea(R10, rip("k_args"))
     a.mov_r64_mem(RAX, rip("d_logits"));   a.mov_mem_r64(mem(R10, 0), RAX)
     a.mov_r64_mem(RAX, rip("d_next_tok")); a.mov_mem_r64(mem(R10, 8), RAX)
@@ -1298,20 +1393,696 @@ def emit_hybrid_forward_pass(a: Assembler):
     a.lea(R9, rip("k_ptrs"))
     a.call("fn_gpu_launch")
 
-    # DtoH 4B + stream sync
-    a.lea(RDI, rip("host_next_tok"))
+    a.mov_r64_mem(RDI, rip("h_next_tok"))
     a.mov_r64_mem(RSI, rip("d_next_tok"))
     a.mov_r32_imm32(RDX, 4)
     a.call("fn_gpu_dtoh_async")
+
+    a.add_r64_imm(RSP, 8)
+    a.ret()
+
+    # =========================================================================
+    # fn_hybrid_capture_graphs()
+    # Captures:
+    #   1. cu_graph_prefix: embed + GPU layers [0..n_gpu-1] + pre_moe[n_gpu] + DtoH
+    #   2. cu_graph_shexp[L]: shared expert launch for each CPU layer L
+    #   3. cu_graph_step[L]: post_moe[L] + (pre_moe[L+1] + DtoH if L+1 < n_layers)
+    #   4. cu_graph_last_logits: post_moe[last] + tail_logits + DtoH(h_next_tok)
+    # =========================================================================
+    a.label("fn_hybrid_capture_graphs")
+    a.push(R12)
+    a.push(R13)
+    a.sub_r64_imm(RSP, 8)  # RSP%16==0
+
+    # 1. Capture cu_graph_prefix
+    a.call("fn_gpu_capture_begin")
+
+    a.lea(R10, rip("k_args"))
+    a.mov_r64_mem(RAX, rip("d_token_embd")); a.mov_mem_r64(mem(R10, 0), RAX)
+    a.mov_r64_mem(RAX, rip("d_x"));          a.mov_mem_r64(mem(R10, 8), RAX)
+    a.mov_r64_mem(RAX, rip("d_tok_pos"));    a.mov_mem_r64(mem(R10, 16), RAX)
+    a.mov_r64_mem(RAX, rip("m_d_model"));    a.mov_mem_r64(mem(R10, 24), RAX)
+    a.lea(RSI, mem(RAX, 255))
+    a.shr_r64_imm(RSI, 8)
+    a.mov_r64_mem(RDI, rip("kf_embed_q8_0"))
+    a.mov_r32_imm32(RDX, 1)
+    a.mov_r32_imm32(RCX, 256)
+    a.xor_r32_r32(R8, R8)
+    a.lea(R9, rip("k_ptrs"))
+    a.call("fn_gpu_launch")
+
+    a.xor_r32_r32(R12, R12)  # L = 0 .. n_gpu_exp_layers - 1
+    a.label(".hcap_pfx_l")
+    a.cmp_r64_mem(R12, rip("n_gpu_exp_layers"))
+    a.jae(".hcap_pfx_first_cpu")
+    a.mov_r64_r64(RDI, R12)
+    a.xor_r32_r32(RSI, RSI)  # emit_dtoh = 0
+    a.call("fn_h_rec_pre_moe")
+    a.mov_r64_r64(RDI, R12)
+    a.call("fn_h_rec_gpu_moe_and_combine")
+    a.inc_r64(R12)
+    a.jmp(".hcap_pfx_l")
+
+    a.label(".hcap_pfx_first_cpu")
+    a.cmp_r64_mem(R12, rip("m_n_layers"))
+    a.jae(".hcap_pfx_end")
+    a.mov_r64_r64(RDI, R12)
+    a.mov_r32_imm32(RSI, 1)  # emit_dtoh = 1 for first CPU layer
+    a.call("fn_h_rec_pre_moe")
+
+    a.label(".hcap_pfx_end")
+    a.call("fn_gpu_capture_end_instantiate")
+    a.mov_mem_r64(rip("cu_graph_prefix"), RAX)
+
+    # 2. Capture per-CPU-layer graphs: cu_graph_shexp[L] and cu_graph_step[L]
+    a.mov_r64_mem(R12, rip("n_gpu_exp_layers"))
+    a.label(".hcap_cpu_l")
+    a.cmp_r64_mem(R12, rip("m_n_layers"))
+    a.jae(".hcap_last_log")
+
+    # cu_graph_shexp[L]
+    a.call("fn_gpu_capture_begin")
+    a.imul_r64_r64_imm(RAX, R12, LAYER_SLOTS)
+    a.shl_r64_imm(RAX, 3)
+    a.lea(RDI, rip("d_layers"))
+    a.add_r64_r64(RDI, RAX)
+    a.call("fn_h_shexp_launch")
+    a.call("fn_gpu_capture_end_instantiate")
+    a.lea(R8, rip("cu_graph_shexp"))
+    a.mov_mem_r64(mem(R8, 0, R12, 8), RAX)
+
+    # cu_graph_step[L]: post_moe[L] + (pre_moe[L+1] if L+1 < n_layers)
+    a.call("fn_gpu_capture_begin")
+    a.mov_r64_r64(RDI, R12)
+    a.call("fn_h_rec_post_moe")
+    a.lea(R13, mem(R12, 1))
+    a.cmp_r64_mem(R13, rip("m_n_layers"))
+    a.jae(".hcap_step_end")
+    a.mov_r64_r64(RDI, R13)
+    a.mov_r32_imm32(RSI, 1)
+    a.call("fn_h_rec_pre_moe")
+    a.label(".hcap_step_end")
+    a.call("fn_gpu_capture_end_instantiate")
+    a.lea(R8, rip("cu_graph_step"))
+    a.mov_mem_r64(mem(R8, 0, R12, 8), RAX)
+
+    a.inc_r64(R12)
+    a.jmp(".hcap_cpu_l")
+
+    # 3. Capture cu_graph_last_logits = post_moe[n_layers - 1] + tail_logits
+    a.label(".hcap_last_log")
+    a.call("fn_gpu_capture_begin")
+    a.mov_r64_mem(RDI, rip("m_n_layers"))
+    a.dec_r64(RDI)
+    a.call("fn_h_rec_post_moe")
+    a.call("fn_h_rec_tail_logits")
+    a.call("fn_gpu_capture_end_instantiate")
+    a.mov_mem_r64(rip("cu_graph_last_logits"), RAX)
+
+    a.add_r64_imm(RSP, 8)
+    a.pop(R13)
+    a.pop(R12)
+    a.ret()
+
+    # =========================================================================
+    # fn_forward_token_hybrid(rdi=tok_id, rsi=pos, rdx=compute_logits) -> rax (next_tok)
+    # Graph-driven execution: 63 cuGraphLaunch calls instead of ~555 kernel/memcpy calls!
+    # =========================================================================
+    a.label("fn_forward_token_hybrid")
+    a.push(RBX)
+    a.push(RBP)
+    a.push(R12)
+    a.push(R13)
+    a.push(R14)
+    a.push(R15)
+    a.sub_r64_imm(RSP, 24)  # [rsp+8]=compute_logits, RSP%16==0
+    a.mov_mem_r64(mem(RSP, 8), RDX)
+
+    # 1. Pack [tok_id, pos] into pinned h_tok_pos -> d_tok_pos async
+    a.mov_r64_mem(R8, rip("h_tok_pos"))
+    a.mov_mem_r32(mem(R8, 0), RDI)
+    a.mov_mem_r32(mem(R8, 4), RSI)
+
+    _prof_start()
+    a.mov_r64_mem(RDI, rip("d_tok_pos"))
+    a.mov_r64_mem(RSI, rip("h_tok_pos"))
+    a.mov_r32_imm32(RDX, 8)
+    a.call("fn_gpu_htod_async")
+
+    # 2. Launch captured prefix graph (embed + layers 0..n_gpu-1 + pre_moe[n_gpu] + 3x DtoH)
+    a.mov_r64_mem(RDI, rip("cu_graph_prefix"))
+    a.call("fn_gpu_graph_launch")
     a.call("fn_gpu_stream_sync")
-    a.mov_r32_mem(RAX, rip("host_next_tok"))
+    _prof_add("prof_gpu_prefix_ns")
+
+    # 3. CPU cold-expert layers: L = n_gpu_exp_layers .. m_n_layers - 1
+    a.mov_r64_mem(R12, rip("n_gpu_exp_layers"))
+    a.label(".hfwd_cpu_layer")
+    a.cmp_r64_mem(R12, rip("m_n_layers"))
+    a.jae(".hfwd_ret_zero")
+
+    # Launch GPU Shared Expert graph asynchronously (overlapped with CPU cold experts!)
+    a.lea(R8, rip("cu_graph_shexp"))
+    a.mov_r64_mem(RDI, mem(R8, 0, R12, 8))
+    a.call("fn_gpu_graph_launch")
+
+    # R14 = &w_layers[L * LAYER_SLOTS], RBP = &wt_layers[L * LAYER_SLOTS]
+    a.imul_r64_r64_imm(RAX, R12, LAYER_SLOTS)
+    a.lea(RBP, rip("wt_layers"))
+    a.add_r64_r64(RBP, RAX)
+    a.shl_r64_imm(RAX, 3)
+    a.lea(R14, rip("w_layers"))
+    a.add_r64_r64(R14, RAX)
+
+    # Populate CPU MoE descriptors from zero-copy host mmap pointers
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_GATE_EXPS * 8)); a.mov_mem_r64(rip("mc_w_gate"), RAX)
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_UP_EXPS * 8));   a.mov_mem_r64(rip("mc_w_up"), RAX)
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(rip("mc_w_down"), RAX)
+    a.movzx_r64_mem8(RAX, mem(RBP, SLOT_FFN_DOWN_EXPS));  a.mov_mem_r64(rip("mc_down_ttype"), RAX)
+
+    a.mov_r64_mem(RAX, rip("m_d_model"))
+    a.shr_r64_imm(RAX, 8)
+    a.imul_r64_r64_imm(RAX, RAX, 110)
+    a.mov_mem_r64(rip("mc_gate_row_bytes"), RAX)
+    a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
+    a.imul_r64_r64(RAX, RCX)
+    a.mov_mem_r64(rip("mc_gate_exp_bytes"), RAX)
+
+    a.mov_r64_mem(RAX, rip("m_d_ff_exp"))
+    a.shr_r64_imm(RAX, 8)
+    a.cmp_mem64_imm(rip("mc_down_ttype"), 14)
+    a.je(".hfwd_cpu_q6_sz")
+    a.imul_r64_r64_imm(RAX, RAX, 136)
+    a.jmp(".hfwd_cpu_dn_sz")
+    a.label(".hfwd_cpu_q6_sz")
+    a.imul_r64_r64_imm(RAX, RAX, 210)
+    a.label(".hfwd_cpu_dn_sz")
+    a.mov_mem_r64(rip("mc_down_row_bytes"), RAX)
+    a.mov_r64_mem(RCX, rip("m_d_model"))
+    a.imul_r64_r64(RAX, RCX)
+    a.mov_mem_r64(rip("mc_down_exp_bytes"), RAX)
+
+    # Quantize h_xb -> Q15 & dispatch Gate+Up+SwiGLU
+    _prof_start()
+    a.mov_r64_mem(RDI, rip("h_xb"))
+    a.mov_r64_mem(RSI, rip("mc_xb_q15"))
+    a.mov_r64_mem(RDX, rip("mc_xb_scales"))
+    a.mov_r64_mem(RCX, rip("m_d_model"))
+    a.call("fn_mc_quantize_q15")
+
+    a.mov_r64_mem(RDI, rip("m_n_experts_used"))
+    a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
+    a.imul_r64_r64(RDI, RCX)
+    a.call("fn_dispatch_moe_gate_up")
+    _prof_add("prof_cpu_gu_ns")
+
+    # Quantize h_exp_hidden -> Q15 & dispatch Down-Accum
+    _prof_start()
+    a.mov_r64_mem(RDI, rip("h_exp_hidden"))
+    a.mov_r64_mem(RSI, rip("mc_hidden_q15"))
+    a.mov_r64_mem(RDX, rip("mc_hidden_scales"))
+    a.mov_r64_mem(RCX, rip("m_n_experts_used"))
+    a.mov_r64_mem(RAX, rip("m_d_ff_exp"))
+    a.imul_r64_r64(RCX, RAX)
+    a.call("fn_mc_quantize_q15")
+
+    a.mov_r64_mem(RDI, rip("m_d_model"))
+    a.call("fn_dispatch_moe_down")
+    if profile:
+        a.cmp_mem64_imm(rip("mc_down_ttype"), 14)
+        a.je(".hprof_dn_q6k")
+        _prof_add("prof_cpu_dn_iq4_ns")
+        a.jmp(".hprof_dn_done")
+        a.label(".hprof_dn_q6k")
+        _prof_add("prof_cpu_dn_q6k_ns")
+        a.label(".hprof_dn_done")
+
+    # Check if last layer
+    a.lea(R13, mem(R12, 1))
+    a.cmp_r64_mem(R13, rip("m_n_layers"))
+    a.jae(".hfwd_last_layer")
+
+    # Launch fused cu_graph_step[L] (post_moe[L] + pre_moe[L+1] + 3x DtoH) + sync
+    _prof_start()
+    a.lea(R8, rip("cu_graph_step"))
+    a.mov_r64_mem(RDI, mem(R8, 0, R12, 8))
+    a.call("fn_gpu_graph_launch")
+    a.call("fn_gpu_stream_sync")
+    _prof_add("prof_gpu_pre_moe_ns")
+
+    a.mov_r64_r64(R12, R13)
+    a.jmp(".hfwd_cpu_layer")
+
+    a.label(".hfwd_last_layer")
+    _prof_start()
+    a.cmp_mem64_imm(mem(RSP, 8), 0)
+    a.je(".hfwd_last_nolog")
+    a.mov_r64_mem(RDI, rip("cu_graph_last_logits"))
+    a.call("fn_gpu_graph_launch")
+    a.call("fn_gpu_stream_sync")
+    _prof_add("prof_gpu_tail_ns")
+    a.mov_r64_mem(R8, rip("h_next_tok"))
+    a.mov_r32_mem(RAX, mem(R8, 0))
     a.jmp(".hfwd_ret")
+
+    a.label(".hfwd_last_nolog")
+    a.lea(R8, rip("cu_graph_step"))
+    a.mov_r64_mem(RDI, mem(R8, 0, R12, 8))
+    a.call("fn_gpu_graph_launch")
+    a.call("fn_gpu_stream_sync")
+    _prof_add("prof_gpu_tail_ns")
 
     a.label(".hfwd_ret_zero")
     a.xor_r32_r32(RAX, RAX)
 
     a.label(".hfwd_ret")
     a.add_r64_imm(RSP, 24)
+    a.pop(R15)
+    a.pop(R14)
+    a.pop(R13)
+    a.pop(R12)
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
+
+    # =========================================================================
+    # fn_prefill_batch_hybrid(rdi=tok_buf, rsi=start_pos, rdx=batch_len, rcx=compute_logits)
+    #   -> rax (next_tok if compute_logits else 0)
+    # Batched expert-grouped prefill (batch_len <= 64): streams each active DDR5
+    # expert matrix ONCE per layer and reuses it across all prompt tokens routed to it!
+    # =========================================================================
+    a.label("fn_prefill_batch_hybrid")
+    a.push(RBX)
+    a.push(RBP)
+    a.push(R12)
+    a.push(R13)
+    a.push(R14)
+    a.push(R15)
+    # Stack frame (56 bytes, RSP%16==0):
+    # [rsp+0]  = tok_buf
+    # [rsp+8]  = start_pos
+    # [rsp+16] = batch_len
+    # [rsp+24] = compute_logits
+    # [rsp+32] = d_model_bytes (d_model * 4)
+    a.sub_r64_imm(RSP, 56)
+    a.mov_mem_r64(mem(RSP, 0), RDI)
+    a.mov_mem_r64(mem(RSP, 8), RSI)
+    a.mov_mem_r64(mem(RSP, 16), RDX)
+    a.mov_mem_r64(mem(RSP, 24), RCX)
+    a.mov_r64_mem(RAX, rip("m_d_model"))
+    a.shl_r64_imm(RAX, 2)
+    a.mov_mem_r64(mem(RSP, 32), RAX)
+
+    # --- Step 1: GPU prefix (embed + layers 0..n_gpu-1 + pre_moe[n_gpu] + shexp[n_gpu]) ---
+    a.xor_r32_r32(R13, R13)  # t = 0 .. batch_len - 1
+    a.label(".hpfb_pfx_t")
+    a.cmp_r64_mem(R13, mem(RSP, 16))
+    a.jae(".hpfb_cpu_layers")
+
+    a.mov_r64_mem(R8, mem(RSP, 0))
+    a.mov_r32_mem(RAX, mem(R8, 0, R13, 4))  # tok_id
+    a.mov_r64_mem(RDX, mem(RSP, 8))
+    a.add_r64_r64(RDX, R13)                 # pos = start_pos + t
+    a.mov_r64_mem(R8, rip("h_tok_pos"))
+    a.mov_mem_r32(mem(R8, 0), RAX)
+    a.mov_mem_r32(mem(R8, 4), RDX)
+
+    a.mov_r64_mem(RDI, rip("d_tok_pos"))
+    a.mov_r64_mem(RSI, rip("h_tok_pos"))
+    a.mov_r32_imm32(RDX, 8)
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("cu_graph_prefix"))
+    a.call("fn_gpu_graph_launch")
+
+    a.mov_r64_mem(RAX, rip("n_gpu_exp_layers"))
+    a.lea(R8, rip("cu_graph_shexp"))
+    a.mov_r64_mem(RDI, mem(R8, 0, RAX, 8))
+    a.call("fn_gpu_graph_launch")
+
+    # DtoH d_x -> pf_x[t], d_shexp_out -> pf_shexp[t]
+    a.mov_r64_mem(R14, mem(RSP, 32))        # d_model * 4
+    a.imul_r64_r64(R14, R13)                # t * d_model * 4
+
+    a.mov_r64_mem(RDI, rip("pf_x"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("d_x"))
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_dtoh_async")
+
+    a.mov_r64_mem(RDI, rip("pf_shexp"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("d_shexp_out"))
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_dtoh_async")
+    a.call("fn_gpu_stream_sync")
+
+    # Copy h_xb -> pf_xb[t], h_topk_ids -> pf_ids[t*64], h_topk_w -> pf_w[t*64]
+    a.mov_r64_mem(RDI, rip("pf_xb"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("h_xb"))
+    a.mov_r64_mem(RCX, mem(RSP, 32))
+    a.rep_movsb()
+
+    a.mov_r64_r64(R15, R13)
+    a.shl_r64_imm(R15, 6)                   # t * 64
+    a.mov_r64_mem(RDI, rip("pf_ids"))
+    a.add_r64_r64(RDI, R15)
+    a.mov_r64_mem(RSI, rip("h_topk_ids"))
+    a.mov_r64_mem(RCX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RCX, 2)
+    a.rep_movsb()
+
+    a.mov_r64_mem(RDI, rip("pf_w"))
+    a.add_r64_r64(RDI, R15)
+    a.mov_r64_mem(RSI, rip("h_topk_w"))
+    a.mov_r64_mem(RCX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RCX, 2)
+    a.rep_movsb()
+
+    a.inc_r64(R13)
+    a.jmp(".hpfb_pfx_t")
+
+    # --- Step 2: CPU cold-expert layers L = n_gpu_exp_layers .. m_n_layers - 1 ---
+    a.label(".hpfb_cpu_layers")
+    a.mov_r64_mem(R12, rip("n_gpu_exp_layers"))
+
+    a.label(".hpfb_layer")
+    a.cmp_r64_mem(R12, rip("m_n_layers"))
+    a.jae(".hpfb_ret_zero")
+
+    # 2a. Quantize pf_xb[t] -> (pf_xb_q15[t], pf_xb_scales[t]) for t = 0 .. batch_len - 1
+    a.xor_r32_r32(R13, R13)
+    a.label(".hpfb_q15_t")
+    a.cmp_r64_mem(R13, mem(RSP, 16))
+    a.jae(".hpfb_group")
+    a.mov_r64_mem(RCX, rip("m_d_model"))
+    a.mov_r64_r64(RDI, RCX)
+    a.imul_r64_r64(RDI, R13)
+    a.shl_r64_imm(RDI, 2)
+    a.add_r64_mem(RDI, rip("pf_xb"))
+    a.mov_r64_r64(RSI, RCX)
+    a.imul_r64_r64(RSI, R13)
+    a.shl_r64_imm(RSI, 1)
+    a.add_r64_mem(RSI, rip("pf_xb_q15"))
+    a.mov_r64_r64(RDX, RCX)
+    a.shr_r64_imm(RDX, 3)
+    a.imul_r64_r64(RDX, R13)
+    a.add_r64_mem(RDX, rip("pf_xb_scales"))
+    a.call("fn_mc_quantize_q15")
+    a.inc_r64(R13)
+    a.jmp(".hpfb_q15_t")
+
+    # 2b. Group (t, k) pairs by expert_id into pf_exp_cnt, pf_exp_off, pf_active_exps, pf_pairs
+    a.label(".hpfb_group")
+    # Zero pf_exp_cnt[0 .. m_n_experts - 1]
+    a.mov_r64_mem(RDI, rip("pf_exp_cnt"))
+    a.mov_r64_mem(RCX, rip("m_n_experts"))
+    a.shl_r64_imm(RCX, 2)
+    a.xor_r32_r32(RAX, RAX)
+    a.rep_stosb()
+
+    # Count occurrences per expert_id
+    a.xor_r32_r32(R13, R13)  # t
+    a.label(".hpfb_cnt_t")
+    a.cmp_r64_mem(R13, mem(RSP, 16))
+    a.jae(".hpfb_psum")
+    a.mov_r64_r64(R8, R13)
+    a.shl_r64_imm(R8, 6)
+    a.add_r64_mem(R8, rip("pf_ids"))
+    a.xor_r32_r32(RCX, RCX)  # k
+    a.label(".hpfb_cnt_k")
+    a.cmp_r64_mem(RCX, rip("m_n_experts_used"))
+    a.jae(".hpfb_cnt_t_next")
+    a.mov_r32_mem(RAX, mem(R8, 0, RCX, 4))  # eid
+    a.mov_r64_mem(R9, rip("pf_exp_cnt"))
+    a.mov_r32_mem(RDX, mem(R9, 0, RAX, 4))
+    a.inc_r64(RDX)
+    a.mov_mem_r32(mem(R9, 0, RAX, 4), RDX)
+    a.inc_r64(RCX)
+    a.jmp(".hpfb_cnt_k")
+    a.label(".hpfb_cnt_t_next")
+    a.inc_r64(R13)
+    a.jmp(".hpfb_cnt_t")
+
+    # Prefix sum -> pf_exp_off & build pf_active_exps
+    a.label(".hpfb_psum")
+    a.xor_r32_r32(R13, R13)  # eid = 0 .. m_n_experts - 1
+    a.xor_r32_r32(R14, R14)  # running offset
+    a.xor_r32_r32(R15, R15)  # n_active
+    a.label(".hpfb_ps_e")
+    a.cmp_r64_mem(R13, rip("m_n_experts"))
+    a.jae(".hpfb_ps_done")
+    a.mov_r64_mem(R8, rip("pf_exp_off"))
+    a.mov_mem_r32(mem(R8, 0, R13, 4), R14)
+    a.mov_r64_mem(R9, rip("pf_exp_cnt"))
+    a.mov_r32_mem(RAX, mem(R9, 0, R13, 4))
+    a.test_r32_r32(RAX, RAX)
+    a.jz(".hpfb_ps_next")
+    a.mov_r64_mem(R10, rip("pf_active_exps"))
+    a.mov_mem_r32(mem(R10, 0, R15, 4), R13)
+    a.inc_r64(R15)
+    a.add_r64_r64(R14, RAX)
+    a.label(".hpfb_ps_next")
+    a.inc_r64(R13)
+    a.jmp(".hpfb_ps_e")
+
+    a.label(".hpfb_ps_done")
+    a.mov_mem_r64(rip("pf_n_active"), R15)
+
+    # Scatter (t << 8) | k into pf_pairs using pf_exp_off as write cursor
+    a.xor_r32_r32(R13, R13)  # t
+    a.label(".hpfb_sc_t")
+    a.cmp_r64_mem(R13, mem(RSP, 16))
+    a.jae(".hpfb_restore_off")
+    a.mov_r64_r64(R8, R13)
+    a.shl_r64_imm(R8, 6)
+    a.add_r64_mem(R8, rip("pf_ids"))
+    a.xor_r32_r32(RCX, RCX)  # k
+    a.label(".hpfb_sc_k")
+    a.cmp_r64_mem(RCX, rip("m_n_experts_used"))
+    a.jae(".hpfb_sc_t_next")
+    a.mov_r32_mem(RAX, mem(R8, 0, RCX, 4))  # eid
+    a.mov_r64_mem(R9, rip("pf_exp_off"))
+    a.mov_r32_mem(RDX, mem(R9, 0, RAX, 4))  # pos
+    a.lea(RBX, mem(RDX, 1))
+    a.mov_mem_r32(mem(R9, 0, RAX, 4), RBX)
+    a.mov_r64_r64(RBX, R13)
+    a.shl_r64_imm(RBX, 8)
+    a.or_r64_r64(RBX, RCX)                  # (t << 8) | k
+    a.mov_r64_mem(R10, rip("pf_pairs"))
+    a.mov_mem_r32(mem(R10, 0, RDX, 4), RBX)
+    a.inc_r64(RCX)
+    a.jmp(".hpfb_sc_k")
+    a.label(".hpfb_sc_t_next")
+    a.inc_r64(R13)
+    a.jmp(".hpfb_sc_t")
+
+    # Restore pf_exp_off[eid] -= pf_exp_cnt[eid]
+    a.label(".hpfb_restore_off")
+    a.xor_r32_r32(R13, R13)
+    a.label(".hpfb_ro_e")
+    a.cmp_r64_mem(R13, rip("m_n_experts"))
+    a.jae(".hpfb_run_cpu")
+    a.mov_r64_mem(R8, rip("pf_exp_off"))
+    a.mov_r64_mem(R9, rip("pf_exp_cnt"))
+    a.mov_r32_mem(RAX, mem(R8, 0, R13, 4))
+    a.mov_r32_mem(RDX, mem(R9, 0, R13, 4))
+    a.sub_r32_r32(RAX, RDX)
+    a.mov_mem_r32(mem(R8, 0, R13, 4), RAX)
+    a.inc_r64(R13)
+    a.jmp(".hpfb_ro_e")
+
+    # 2c. Populate CPU MoE descriptors for layer L
+    a.label(".hpfb_run_cpu")
+    a.imul_r64_r64_imm(RAX, R12, LAYER_SLOTS)
+    a.lea(RBP, rip("wt_layers"))
+    a.add_r64_r64(RBP, RAX)
+    a.shl_r64_imm(RAX, 3)
+    a.lea(R14, rip("w_layers"))
+    a.add_r64_r64(R14, RAX)
+
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_GATE_EXPS * 8)); a.mov_mem_r64(rip("mc_w_gate"), RAX)
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_UP_EXPS * 8));   a.mov_mem_r64(rip("mc_w_up"), RAX)
+    a.mov_r64_mem(RAX, mem(R14, SLOT_FFN_DOWN_EXPS * 8)); a.mov_mem_r64(rip("mc_w_down"), RAX)
+    a.movzx_r64_mem8(RAX, mem(RBP, SLOT_FFN_DOWN_EXPS));  a.mov_mem_r64(rip("mc_down_ttype"), RAX)
+
+    a.mov_r64_mem(RAX, rip("m_d_model"))
+    a.shr_r64_imm(RAX, 8)
+    a.imul_r64_r64_imm(RAX, RAX, 110)
+    a.mov_mem_r64(rip("mc_gate_row_bytes"), RAX)
+    a.mov_r64_mem(RCX, rip("m_d_ff_exp"))
+    a.imul_r64_r64(RAX, RCX)
+    a.mov_mem_r64(rip("mc_gate_exp_bytes"), RAX)
+
+    a.mov_r64_mem(RAX, rip("m_d_ff_exp"))
+    a.shr_r64_imm(RAX, 8)
+    a.cmp_mem64_imm(rip("mc_down_ttype"), 14)
+    a.je(".hpfb_q6_sz")
+    a.imul_r64_r64_imm(RAX, RAX, 136)
+    a.jmp(".hpfb_dn_sz")
+    a.label(".hpfb_q6_sz")
+    a.imul_r64_r64_imm(RAX, RAX, 210)
+    a.label(".hpfb_dn_sz")
+    a.mov_mem_r64(rip("mc_down_row_bytes"), RAX)
+    a.mov_r64_mem(RCX, rip("m_d_model"))
+    a.imul_r64_r64(RAX, RCX)
+    a.mov_mem_r64(rip("mc_down_exp_bytes"), RAX)
+
+    # 2d. Parallel expert-grouped CPU MoE + deterministic k=0..topk-1 reduction
+    a.mov_r64_mem(RDI, rip("pf_n_active"))
+    a.call("fn_dispatch_moe_prefill_batch")
+
+    a.mov_r64_mem(RDI, mem(RSP, 16))
+    a.call("fn_moe_cpu_prefill_reduce")
+
+    # 2e. GPU transition L -> L+1 (or final logits if L == n_layers - 1)
+    a.lea(R15, mem(R12, 1))
+    a.cmp_r64_mem(R15, rip("m_n_layers"))
+    a.jae(".hpfb_last_layer")
+
+    a.xor_r32_r32(R13, R13)  # t = 0 .. batch_len - 1
+    a.label(".hpfb_step_t")
+    a.cmp_r64_mem(R13, mem(RSP, 16))
+    a.jae(".hpfb_next_layer")
+
+    a.mov_r64_mem(R8, mem(RSP, 0))
+    a.mov_r32_mem(RAX, mem(R8, 0, R13, 4))
+    a.mov_r64_mem(RDX, mem(RSP, 8))
+    a.add_r64_r64(RDX, R13)
+    a.mov_r64_mem(R8, rip("h_tok_pos"))
+    a.mov_mem_r32(mem(R8, 0), RAX)
+    a.mov_mem_r32(mem(R8, 4), RDX)
+
+    a.mov_r64_mem(RDI, rip("d_tok_pos"))
+    a.mov_r64_mem(RSI, rip("h_tok_pos"))
+    a.mov_r32_imm32(RDX, 8)
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(R14, mem(RSP, 32))
+    a.imul_r64_r64(R14, R13)
+
+    a.mov_r64_mem(RDI, rip("d_x"))
+    a.mov_r64_mem(RSI, rip("pf_x"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("d_xb"))
+    a.mov_r64_mem(RSI, rip("pf_xb"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("d_shexp_out"))
+    a.mov_r64_mem(RSI, rip("pf_shexp"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    # Copy pf_moe_out[t] -> pinned h_moe_out (consumed by cu_graph_step[L])
+    a.mov_r64_mem(RDI, rip("h_moe_out"))
+    a.mov_r64_mem(RSI, rip("pf_moe_out"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RCX, mem(RSP, 32))
+    a.rep_movsb()
+
+    a.lea(R8, rip("cu_graph_step"))
+    a.mov_r64_mem(RDI, mem(R8, 0, R12, 8))
+    a.call("fn_gpu_graph_launch")
+
+    a.lea(R8, rip("cu_graph_shexp"))
+    a.mov_r64_mem(RDI, mem(R8, 0, R15, 8))
+    a.call("fn_gpu_graph_launch")
+
+    a.mov_r64_mem(RDI, rip("pf_x"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("d_x"))
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_dtoh_async")
+
+    a.mov_r64_mem(RDI, rip("pf_shexp"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("d_shexp_out"))
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_dtoh_async")
+    a.call("fn_gpu_stream_sync")
+
+    a.mov_r64_mem(RDI, rip("pf_xb"))
+    a.add_r64_r64(RDI, R14)
+    a.mov_r64_mem(RSI, rip("h_xb"))
+    a.mov_r64_mem(RCX, mem(RSP, 32))
+    a.rep_movsb()
+
+    a.mov_r64_r64(RBX, R13)
+    a.shl_r64_imm(RBX, 6)
+    a.mov_r64_mem(RDI, rip("pf_ids"))
+    a.add_r64_r64(RDI, RBX)
+    a.mov_r64_mem(RSI, rip("h_topk_ids"))
+    a.mov_r64_mem(RCX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RCX, 2)
+    a.rep_movsb()
+
+    a.mov_r64_mem(RDI, rip("pf_w"))
+    a.add_r64_r64(RDI, RBX)
+    a.mov_r64_mem(RSI, rip("h_topk_w"))
+    a.mov_r64_mem(RCX, rip("m_n_experts_used"))
+    a.shl_r64_imm(RCX, 2)
+    a.rep_movsb()
+
+    a.inc_r64(R13)
+    a.jmp(".hpfb_step_t")
+
+    a.label(".hpfb_next_layer")
+    a.mov_r64_r64(R12, R15)
+    a.jmp(".hpfb_layer")
+
+    # Last layer: only need final logits for t = batch_len - 1 if compute_logits != 0
+    a.label(".hpfb_last_layer")
+    a.cmp_mem64_imm(mem(RSP, 24), 0)
+    a.je(".hpfb_ret_zero")
+
+    a.mov_r64_mem(R13, mem(RSP, 16))
+    a.dec_r64(R13)                          # t = batch_len - 1
+    a.mov_r64_mem(R14, mem(RSP, 32))
+    a.imul_r64_r64(R14, R13)
+
+    a.mov_r64_mem(RDI, rip("d_x"))
+    a.mov_r64_mem(RSI, rip("pf_x"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("d_xb"))
+    a.mov_r64_mem(RSI, rip("pf_xb"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("d_shexp_out"))
+    a.mov_r64_mem(RSI, rip("pf_shexp"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RDX, mem(RSP, 32))
+    a.call("fn_gpu_htod_async")
+
+    a.mov_r64_mem(RDI, rip("h_moe_out"))
+    a.mov_r64_mem(RSI, rip("pf_moe_out"))
+    a.add_r64_r64(RSI, R14)
+    a.mov_r64_mem(RCX, mem(RSP, 32))
+    a.rep_movsb()
+
+    a.mov_r64_mem(RDI, rip("cu_graph_last_logits"))
+    a.call("fn_gpu_graph_launch")
+    a.call("fn_gpu_stream_sync")
+    a.mov_r64_mem(R8, rip("h_next_tok"))
+    a.mov_r32_mem(RAX, mem(R8, 0))
+    a.jmp(".hpfb_ret")
+
+    a.label(".hpfb_ret_zero")
+    a.xor_r32_r32(RAX, RAX)
+
+    a.label(".hpfb_ret")
+    a.add_r64_imm(RSP, 56)
     a.pop(R15)
     a.pop(R14)
     a.pop(R13)

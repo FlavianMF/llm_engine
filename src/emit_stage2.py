@@ -293,7 +293,7 @@ def build_stage2(out_bin="build/engine_gpu", out_hex="build/engine_gpu.hex"):
     print(f"Emitted {out_bin} ({len(elf_bytes)} bytes, RX={len(a.buf)} B, RW_memsz={st.size} B) and {out_hex}")
 
 
-def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hybrid.hex"):
+def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hybrid.hex", profile=False):
     """Build Stage 2B Hybrid Split MoE engine (W^X dynamic ELF64 + PTX ISA 9.0 + AVX2 pool)."""
     dyn = DynamicLayout(["libcuda.so.1"], CUDA_SYMS, base_vaddr=BASE_VADDR)
     a = Assembler(base_vaddr=dyn.rx_code_vaddr)
@@ -346,6 +346,8 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.jne(".h_run_inf")
     a.call("fn_print_hybrid_plan")
     a.call("fn_print_metrics_gpu")
+    if profile:
+        a.call("fn_print_hybrid_profile")
     a.mov_r64_mem(RDI, rip("cu_ctx"))
     a.call_mem(rip("got_cuCtxDestroy_v2"))
     a.xor_r32_r32(RDI, RDI)
@@ -381,29 +383,55 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.mov_mem_r64(rip("prompt_tok_cnt"), RAX)
     a.mov_mem_r64(rip("st_prompt_tokens"), RAX)
 
-    # --- Prefill loop ---
+    # --- Prefill loop (Slice 3: batched expert-grouped prefill in chunks of <= 64) ---
     a.call("fn_now_ns")
     a.mov_r64_r64(R15, RAX)
     a.mov_r64_mem(R12, rip("prompt_tok_cnt"))
     a.xor_r32_r32(R13, R13)  # pos = 0
     a.xor_r32_r32(R14, R14)  # next_tok = 0
 
+    a.cmp_r64_imm(R12, 1)
+    a.ja(".h_pp_batch_loop")
+
+    # Single-token prompt fast path
     a.label(".h_pp_loop")
     a.cmp_r64_r64(R13, R12)
     a.jae(".h_pp_done")
     a.mov_r64_mem(RAX, rip("prompt_tok_buf"))
     a.mov_r32_mem(RDI, mem(RAX, 0, R13, 4))
     a.mov_r64_r64(RSI, R13)
-    a.lea(RCX, mem(R13, 1))
-    a.xor_r32_r32(RDX, RDX)
-    a.cmp_r64_r64(RCX, R12)
-    a.jne(".h_pp_nolog")
     a.mov_r32_imm32(RDX, 1)
-    a.label(".h_pp_nolog")
     a.call("fn_forward_token_hybrid")
     a.mov_r64_r64(R14, RAX)
     a.inc_r64(R13)
-    a.jmp(".h_pp_loop")
+    a.jmp(".h_pp_done")
+
+    # Multi-token batched expert-grouped prefill (chunks of up to 64 tokens)
+    a.label(".h_pp_batch_loop")
+    a.cmp_r64_r64(R13, R12)
+    a.jae(".h_pp_done")
+    a.mov_r64_r64(RDX, R12)
+    a.sub_r64_r64(RDX, R13)  # rem = n_prompt - pos
+    a.cmp_r64_imm(RDX, 64)
+    a.jbe(".h_pp_chunk_ok")
+    a.mov_r32_imm32(RDX, 64)
+    a.label(".h_pp_chunk_ok")
+    a.lea(RAX, mem(R13, 0, RDX, 1))  # next_pos = pos + chunk
+    a.xor_r32_r32(RCX, RCX)          # compute_logits = 0
+    a.cmp_r64_r64(RAX, R12)
+    a.jb(".h_pp_chunk_go")
+    a.mov_r32_imm32(RCX, 1)          # last chunk -> compute_logits = 1
+    a.label(".h_pp_chunk_go")
+    a.mov_r64_mem(RDI, rip("prompt_tok_buf"))
+    a.lea(RDI, mem(RDI, 0, R13, 4))  # tok_buf + pos * 4
+    a.mov_r64_r64(RSI, R13)          # start_pos
+    a.push(RAX)                      # save next_pos
+    a.sub_r64_imm(RSP, 8)            # keep RSP%16==0
+    a.call("fn_prefill_batch_hybrid")
+    a.add_r64_imm(RSP, 8)
+    a.pop(R13)                       # pos = next_pos
+    a.mov_r64_r64(R14, RAX)
+    a.jmp(".h_pp_batch_loop")
 
     a.label(".h_pp_done")
     a.call("fn_now_ns")
@@ -411,6 +439,12 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.mov_mem_r64(rip("st_pp_ns"), RAX)
 
     # --- Decode loop ---
+    if profile:
+        for psym in [
+            "prof_gpu_prefix_ns", "prof_gpu_pre_moe_ns", "prof_cpu_gu_ns",
+            "prof_cpu_dn_iq4_ns", "prof_cpu_dn_q6k_ns", "prof_gpu_tail_ns",
+        ]:
+            a.mov_mem64_imm32(rip(psym), 0)
     a.call("fn_now_ns")
     a.mov_r64_r64(R15, RAX)
     a.xor_r32_r32(RBX, RBX)  # gen_count = 0
@@ -454,6 +488,8 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
     a.shr_r64_imm(RAX, 20)
     a.mov_mem_r64(rip("st_vram_used_mib"), RAX)
     a.call("fn_print_metrics_gpu")
+    if profile:
+        a.call("fn_print_hybrid_profile")
 
     a.mov_r64_mem(RDI, rip("cu_ctx"))
     a.call_mem(rip("got_cuCtxDestroy_v2"))
@@ -498,7 +534,7 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
         ("hkn_q6k_dn", "moe_exp_down_q6_k", "kf_moe_exp_down_q6_k"),
     ]
     emit_hybrid_planner_and_init(a, ro, PTX_QWEN3_Q8_0 + "\n" + PTX_QWEN35_MOE, base_kernels)
-    emit_hybrid_forward_pass(a)
+    emit_hybrid_forward_pass(a, profile=profile)
 
     ro.emit_into(a)
 
@@ -523,6 +559,6 @@ def build_stage2_hybrid(out_bin="build/engine_hybrid", out_hex="build/engine_hyb
 
 if __name__ == "__main__":
     if "--tier" in sys.argv and "hybrid" in sys.argv:
-        build_stage2_hybrid()
+        build_stage2_hybrid(profile="--profile" in sys.argv)
     else:
         build_stage2()
